@@ -75,6 +75,12 @@ export const MenuOverlay: React.FC<MenuOverlayProps> = ({
       icon: 'fas fa-user-shield',
       route: '/privacy'
     },
+    { 
+      id: 'child-safety', 
+      title: 'Child Safety Standards', 
+      icon: 'fas fa-shield-alt',
+      route: '/child-safety'
+    },
     { id: 'help', title: 'Help & Support', icon: 'fas fa-question-circle' },
     { 
       id: 'terms', 

@@ -4,11 +4,16 @@ import { Routes, Route } from 'react-router-dom';
 import App from './App';
 import ScrollRestoration from './components/ScrollRestoration';
 import SplashScreen from './components/SplashScreen';
+import { ChildSafetyPage } from './components/ChildSafety';
 
 export default function AppRouter() {
   const [showSplash, setShowSplash] = useState(() => {
-    // Show splash on initial page load per session
+    // Skip splash screen on public compliance/policy URLs like /child-safety
     try {
+      const path = window.location.pathname.replace(/\/+$/, '');
+      if (path === '/child-safety') {
+        return false;
+      }
       return !sessionStorage.getItem('feathered_splash_seen');
     } catch {
       return true;
@@ -33,8 +38,10 @@ export default function AppRouter() {
         <Route path="/" element={<App initialView="home" />} />
         <Route path="/feed" element={<App initialView="home" />} />
         
-        {/* Legal Pages */}
+        {/* Legal & Safety Pages */}
         <Route path="/privacy" element={<App initialView="privacy" />} />
+        <Route path="/child-safety" element={<ChildSafetyPage />} />
+        <Route path="/child-safety/" element={<ChildSafetyPage />} />
         <Route path="/terms" element={<App initialView="terms" />} />
         
         {/* Settings & Support */}

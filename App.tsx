@@ -41,6 +41,7 @@ import MusicSystem, { GlobalAudioPlayer, MusicCommentsSheet } from './components
 import { GroupsPage } from './components/Groups';
 import { ToolsPage } from './components/Tools';
 import { PrivacyPolicyPage } from './components/PrivacyPolicy';
+import { ChildSafetyPage } from './components/ChildSafety';
 import { SettingsPage } from './components/Settings';
 import { TermsOfServicePage } from './components/TermsOfService';
 import { ChatWindow } from './components/Chat';
@@ -2588,6 +2589,7 @@ export type View =
   | 'memories'
   | 'settings'
   | 'privacy'
+  | 'child-safety'
   | 'terms'
   | 'help'
   | 'profile'
@@ -3873,8 +3875,8 @@ useEffect(() => {
     return;
   }
   
-  // For all other simple views (privacy, terms, settings, etc.)
-  if (['privacy', 'terms', 'settings', 'help', 'notifications', 'messages', 
+  // For all other simple views (privacy, child-safety, terms, settings, etc.)
+  if (['privacy', 'child-safety', 'terms', 'settings', 'help', 'notifications', 'messages', 
        'profiles', 'story-feed', 'birthdays', 'memories', 'tools', 'ads', 
        'brands'].includes(initialView)) {
     setView(initialView as View);
@@ -5630,6 +5632,9 @@ const navigateTo = useCallback((target: View) => {
       break;
     case 'privacy':
       navigate('/privacy');
+      break;
+    case 'child-safety':
+      navigate('/child-safety');
       break;
     case 'terms':
       navigate('/terms');
@@ -12671,6 +12676,7 @@ return (
 
 
         {view === 'privacy' && <PrivacyPolicyPage onNavigateHome={() => setView('home')} />}
+        {view === 'child-safety' && <ChildSafetyPage onNavigateHome={() => setView('home')} />}
         {view === 'terms' && <TermsOfServicePage onNavigateHome={() => setView('home')} />}
         {view === 'help' && <HelpSupportPage onNavigateHome={() => setView('home')} />}
 
