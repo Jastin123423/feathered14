@@ -86,6 +86,13 @@ async function apiSignup(payload: {
   });
 }
 
+async function apiForgotPassword(email: string): Promise<{ success?: boolean; message?: string; error?: string }> {
+  return requestJSON('/api/users/forgot-password', {
+    method: 'POST',
+    body: JSON.stringify({ email }),
+  });
+}
+
 /* =========================
    Brand Header (reusable)
 ========================= */
@@ -111,7 +118,7 @@ const BrandHeader: React.FC<{ size?: number; className?: string }> = ({
 );
 
 /* =========================
-   Forgot Password (UI only)
+   Forgot Password (REAL API)
 ========================= */
 
 interface ForgotPasswordProps {
@@ -121,64 +128,138 @@ interface ForgotPasswordProps {
 export const ForgotPassword: React.FC<ForgotPasswordProps> = ({ onBackToLogin }) => {
   const [email, setEmail] = useState('');
   const [isSent, setIsSent] = useState(false);
+  const [sentMessage, setSentMessage] = useState('');
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (email.trim()) {
+    const cleanedEmail = email.trim().toLowerCase();
+    if (!cleanedEmail) {
+      setError('Please enter your registered email address.');
+      return;
+    }
+
+    setError('');
+    setLoading(true);
+    try {
+      const res = await apiForgotPassword(cleanedEmail);
+      setSentMessage(
+        res?.message ||
+          "If an account with that email exists, we've sent a password reset link. Please check your inbox and spam folder."
+      );
       setIsSent(true);
+    } catch (err: any) {
+      setError(err?.message || 'Unable to send reset link right now. Please try again.');
+    } finally {
+      setLoading(false);
     }
   };
 
   return (
     <div className="min-h-screen bg-[#050B18] flex flex-col items-center justify-center px-4 py-8 animate-fade-in">
-      <div className="w-full max-w-[400px] flex flex-col gap-6">
+      <div className="w-full max-w-[420px] bg-[#0B1120] border border-[#1E293B] rounded-2xl p-6 sm:p-8 flex flex-col gap-6 shadow-xl">
         {/* Brand */}
         <div className="text-center">
           <BrandHeader size={40} className="mb-2" />
-          <h2 className="text-[24px] font-bold text-[#F8FAFC] mt-4">Find Your Account</h2>
-          <p className="text-[#94A3B8] text-[15px] mt-1">
-            Enter your email to search for your account.
-          </p>
+          <h2 className="text-[22px] font-bold text-[#F8FAFC] mt-4">
+            {isSent ? 'Check Your Email' : 'Reset Your Password'}
+          </h2>
+          {!isSent && (
+            <p className="text-[#94A3B8] text-[14px] mt-1.5 leading-relaxed">
+              Enter your registered email address and we&apos;ll send you a secure link to reset your password.
+            </p>
+          )}
         </div>
 
         {isSent ? (
-          <div className="text-center flex flex-col gap-4">
-            <i className="fas fa-check-circle text-5xl text-green-500"></i>
-            <h3 className="text-xl font-bold text-[#F8FAFC]">Reset Link Sent!</h3>
-            <p className="text-[#94A3B8] text-sm">
-              If an account with <strong className="text-[#F8FAFC]">{email}</strong> exists,
-              a reset link has been sent. Check your inbox and spam folder.
-            </p>
-            <button
-              onClick={onBackToLogin}
-              className="w-full bg-[#1E293B] hover:bg-[#334155] text-white font-bold text-[17px] py-3 rounded-md transition-colors"
-            >
-              Back to Login
-            </button>
-          </div>
-        ) : (
-          <form onSubmit={handleSubmit} className="flex flex-col gap-3">
-            <input
-              type="email"
-              placeholder="Email address"
-              className="w-full bg-[#1E293B] border border-[#1E293B] rounded-md px-4 py-3.5 text-[17px] text-[#F8FAFC] placeholder-[#94A3B8] focus:outline-none focus:border-[#1877F2]"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              required
-            />
-            <div className="flex gap-2 mt-1">
+          <div className="text-center flex flex-col gap-5">
+            <div className="w-14 h-14 mx-auto rounded-full bg-[#1877F2]/15 border border-[#1877F2]/30 flex items-center justify-center">
+              <i className="fas fa-envelope-open-text text-2xl text-[#38BDF8]"></i>
+            </div>
+
+            <div className="space-y-2">
+              <p className="text-[#CBD5E1] text-[14.5px] leading-relaxed">
+                {sentMessage}
+              </p>
+              <p className="text-[#64748B] text-[13px]">
+                Reset links expire after 15 minutes and can only be used once.
+              </p>
+            </div>
+
+            <div className="flex flex-col gap-2.5 pt-1">
               <button
                 type="button"
                 onClick={onBackToLogin}
-                className="w-full bg-[#1E293B] hover:bg-[#334155] text-white font-bold text-[17px] py-3 rounded-md transition-colors"
+                className="w-full bg-[#1877F2] hover:bg-[#166FE5] text-white font-bold text-[16px] py-3 rounded-lg transition-colors"
+              >
+                Back to Login
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsSent(false);
+                  setError('');
+                }}
+                className="w-full bg-[#162137] hover:bg-[#1E293B] text-[#CBD5E1] font-semibold text-[14px] py-2.5 rounded-lg border border-[#1E293B] transition-colors"
+              >
+                Try a different email
+              </button>
+            </div>
+          </div>
+        ) : (
+          <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+            {error && (
+              <div
+                role="alert"
+                className="bg-red-950/60 border border-red-500/60 text-red-200 px-4 py-3 rounded-lg text-sm text-center"
+              >
+                {error}
+              </div>
+            )}
+
+            <div className="flex flex-col gap-1.5">
+              <label
+                htmlFor="forgot-password-email"
+                className="text-[13px] font-medium text-[#CBD5E1]"
+              >
+                Registered email address
+              </label>
+              <input
+                id="forgot-password-email"
+                type="email"
+                autoComplete="email"
+                placeholder="you@example.com"
+                className="w-full bg-[#0F172A] border border-[#1E293B] rounded-lg px-4 py-3.5 text-[16px] text-[#F8FAFC] placeholder-[#64748B] focus:outline-none focus:border-[#1877F2] transition-colors"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+                disabled={loading}
+              />
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2.5 mt-1">
+              <button
+                type="button"
+                onClick={onBackToLogin}
+                disabled={loading}
+                className="w-full bg-[#162137] hover:bg-[#1E293B] disabled:opacity-60 text-[#E2E8F0] font-semibold text-[15px] py-3 rounded-lg border border-[#1E293B] transition-colors"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="w-full bg-[#1877F2] hover:bg-[#166FE5] text-white font-bold text-[17px] py-3 rounded-md transition-colors"
+                disabled={loading}
+                className="w-full bg-[#1877F2] hover:bg-[#166FE5] disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold text-[15px] py-3 rounded-lg transition-colors flex items-center justify-center gap-2"
               >
-                Send Reset Link
+                {loading ? (
+                  <>
+                    <span className="w-4 h-4 border-2 border-white/80 border-t-transparent rounded-full animate-spin" />
+                    <span>Sending...</span>
+                  </>
+                ) : (
+                  <span>Send Reset Link</span>
+                )}
               </button>
             </div>
           </form>

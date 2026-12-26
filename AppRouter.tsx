@@ -1,17 +1,28 @@
 // AppRouter.tsx
 import React, { useState } from 'react';
-import { Routes, Route } from 'react-router-dom';
+import { Routes, Route, useNavigate } from 'react-router-dom';
 import App from './App';
 import ScrollRestoration from './components/ScrollRestoration';
 import SplashScreen from './components/SplashScreen';
 import { ChildSafetyPage } from './components/ChildSafety';
+import { ResetPasswordPage } from './components/ResetPassword';
+import { ForgotPassword } from './components/Auth';
+
+function ForgotPasswordRoute() {
+  const navigate = useNavigate();
+  return <ForgotPassword onBackToLogin={() => navigate('/login')} />;
+}
 
 export default function AppRouter() {
   const [showSplash, setShowSplash] = useState(() => {
-    // Skip splash screen on public compliance/policy URLs like /child-safety
+    // Skip splash screen on public compliance/policy and password reset URLs
     try {
       const path = window.location.pathname.replace(/\/+$/, '');
-      if (path === '/child-safety') {
+      if (
+        path === '/child-safety' ||
+        path === '/reset-password' ||
+        path === '/forgot-password'
+      ) {
         return false;
       }
       return !sessionStorage.getItem('feathered_splash_seen');
@@ -37,6 +48,13 @@ export default function AppRouter() {
         {/* Main routes */}
         <Route path="/" element={<App initialView="home" />} />
         <Route path="/feed" element={<App initialView="home" />} />
+        
+        {/* Authentication & Password Reset */}
+        <Route path="/login" element={<App initialView="login" />} />
+        <Route path="/forgot-password" element={<ForgotPasswordRoute />} />
+        <Route path="/forgot-password/" element={<ForgotPasswordRoute />} />
+        <Route path="/reset-password" element={<ResetPasswordPage />} />
+        <Route path="/reset-password/" element={<ResetPasswordPage />} />
         
         {/* Legal & Safety Pages */}
         <Route path="/privacy" element={<App initialView="privacy" />} />

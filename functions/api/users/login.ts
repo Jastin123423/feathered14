@@ -1,6 +1,7 @@
 // functions/api/users/login.ts
 import type { PagesFunction } from "@cloudflare/workers-types";
 import { signJWT } from "./_jwt";
+import { verifyStoredPassword } from "./_password";
 
 type Env = {
   DB: D1Database;
@@ -19,14 +20,6 @@ const json = (data: any, status = 200) =>
     headers: { ...corsHeaders, "Content-Type": "application/json", "Cache-Control": "no-store" },
   });
 
-const sha256Hex = async (password: string) => {
-  const enc = new TextEncoder();
-  const buf = await crypto.subtle.digest("SHA-256", enc.encode(password));
-  return Array.from(new Uint8Array(buf))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-};
-
 export const onRequestOptions: PagesFunction = async () =>
   new Response(null, { status: 204, headers: corsHeaders });
 
@@ -39,7 +32,7 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
       .toLowerCase()
       .replace(/\s+/g, "");
 
-    // Trim password so hashing matches signup.ts exactly.
+    // Trim password so hashing matches login/reset consistently.
     const password = String(body.password ?? "").trim();
 
     if (!email || !password) return json({ error: "email and password are required" }, 400);
@@ -47,7 +40,7 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
     if (!env.JWT_SECRET) return json({ error: "JWT_SECRET not configured" }, 500);
 
     const user = await env.DB
-      .prepare("SELECT * FROM users WHERE email = ?")
+      .prepare("SELECT * FROM users WHERE lower(email) = ?")
       .bind(email)
       .first();
 
@@ -66,8 +59,11 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
       );
     }
 
-    const incomingHash = await sha256Hex(password);
-    if (incomingHash !== (user as any).password_hash) {
+    const passwordMatches = await verifyStoredPassword(
+      password,
+      String((user as any).password_hash || "")
+    );
+    if (!passwordMatches) {
       return json({ error: "Invalid email or password" }, 401);
     }
 

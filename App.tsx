@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { Login, Register } from './components/Auth';
+import { Login, Register, ForgotPassword } from './components/Auth';
 import { Header, Sidebar, RightSidebar } from './components/Layout';
 import {
   CreatePost,
@@ -2595,6 +2595,7 @@ export type View =
   | 'profile'
   | 'login'
   | 'register'
+  | 'forgot-password'
   | 'recorder'
   | 'notifications'
   | 'messages'
@@ -3878,7 +3879,7 @@ useEffect(() => {
   // For all other simple views (privacy, child-safety, terms, settings, etc.)
   if (['privacy', 'child-safety', 'terms', 'settings', 'help', 'notifications', 'messages', 
        'profiles', 'story-feed', 'birthdays', 'memories', 'tools', 'ads', 
-       'brands'].includes(initialView)) {
+       'brands', 'login', 'register', 'forgot-password'].includes(initialView)) {
     setView(initialView as View);
   }
   
@@ -12748,10 +12749,14 @@ return (
           <Login
             onLogin={handleLogin}
             onNavigateToRegister={() => setView('register')}
-            onNavigateToForgotPassword={() => setView('login')}
+            onNavigateToForgotPassword={() => setView('forgot-password')}
             onClose={() => setView('home')}
             error={loginError}
           />
+        )}
+
+        {view === 'forgot-password' && (
+          <ForgotPassword onBackToLogin={() => setView('login')} />
         )}
 
         {view === 'register' && (
