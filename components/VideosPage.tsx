@@ -69,8 +69,16 @@ export const VideosPage: React.FC<VideosPageProps> = ({
   const allVideos = useMemo(() => {
     const videoMap = new Map<string, any>();
 
-    // 1. Process feed posts that are videos
+    // 1. Process feed posts that are videos (exclude direct story items from /api/feeds)
     posts.forEach((post) => {
+      if (
+        post?.source === 'story' ||
+        post?.item_type === 'story' ||
+        String(post?.feed_key || '').startsWith('story:') ||
+        (post?.story_id && !post?.shared_post_id)
+      ) {
+        return;
+      }
       const vUrl =
         post?.video_url ||
         (Array.isArray(post?.media)

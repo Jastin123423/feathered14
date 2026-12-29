@@ -2665,7 +2665,68 @@ export type View =
   | 'product'
   | 'group-post';
 
+const isStoryFeedRow = (row: any): boolean => {
+  if (!row || typeof row !== 'object') return false;
+  const src = String(row?.source ?? '').toLowerCase();
+  const it = String(row?.item_type ?? '').toLowerCase();
+  const kind = String(row?.kind ?? '').toLowerCase();
+  const fk = String(row?.feed_key ?? '').toLowerCase();
+  if (
+    src === 'story_share' ||
+    it === 'story_share' ||
+    kind === 'story_share' ||
+    fk.startsWith('story_share:')
+  ) {
+    return false;
+  }
+  return (
+    src === 'story' ||
+    it === 'story' ||
+    kind === 'story' ||
+    fk.startsWith('story:') ||
+    (Boolean(row?.story_id) && !row?.shared_post_id && !row?.shared_story)
+  );
+};
+
 const normalizeFeedRowToPost = (row: any): PostType => {
+  if (isStoryFeedRow(row)) {
+    const story = normalizeStory(row);
+    const resolvedId = safeNumber(story?.id ?? row?.story_id ?? row?.id ?? 0);
+    return {
+      ...story,
+      id: resolvedId,
+      story_id: resolvedId,
+      source: 'story',
+      item_type: 'story',
+      post_type: 'story',
+      kind: 'story',
+      story_type: story.type,
+      feed_key: row?.feed_key || `story:${resolvedId}`,
+      content: story.text_content || row?.content || '',
+      shares: safeNumber(row?.shares_count ?? row?.shares ?? story.shares_count, 0),
+      shares_count: safeNumber(row?.shares_count ?? row?.shares ?? story.shares_count, 0),
+      views: safeNumber(row?.views_count ?? row?.views ?? story.views_count, 0),
+      views_count: safeNumber(row?.views_count ?? row?.views ?? story.views_count, 0),
+      viewed_by_me: Boolean(row?.viewed_by_me),
+      media: Array.isArray(row?.media) ? row.media : undefined,
+      media_count: row?.media_count ?? undefined,
+      thumb_url: row?.thumb_url ?? undefined,
+      feed_url: row?.feed_url ?? undefined,
+      full_url: row?.full_url ?? undefined,
+      effect_id: row?.effect_id || 'none',
+      music_start: row?.music_start ?? 0,
+      music_end: row?.music_end ?? null,
+      music_duration: row?.music_duration ?? 0,
+      duration: row?.duration ?? 60,
+      expires_at: row?.expires_at ?? null,
+      reactions_preview: safeArray(row?.reactions_preview),
+      reactions_by_type: safeArray(row?.reactions_by_type),
+      reactor_name: row?.reactor_name ?? '',
+      is_verified: Boolean((story as any)?.author?.is_verified || story?.user?.is_verified || row?.is_verified),
+      verified: Boolean((story as any)?.author?.is_verified || story?.user?.is_verified || row?.is_verified),
+    } as any;
+  }
+
   return normalizePost({
     ...row,
     user_id: safeNumber(row?.user_id),
@@ -2855,6 +2916,7 @@ export default function App({ initialView = 'home' }: AppProps) {
   /** ---------- State ---------- */
 const [users, setUsers] = useState<User[]>([]);
 const [posts, setPosts] = useState<PostType[]>([]);
+const [extraFeedItems, setExtraFeedItems] = useState<FeedItem[]>([]);
 const [pushedPosts, setPushedPosts] = useState<Record<number, boolean>>({});
 const [profilePosts, setProfilePosts] = useState<PostType[]>([]);
 const [stories, setStories] = useState<Story[]>([]);
@@ -3144,8 +3206,19 @@ const [recorderActiveTab, setRecorderActiveTab] = useState<'record' | 'preview'>
 
   const activeStory = useMemo(() => {
     if (!activeStoryId) return null;
-    return orderedStories.find(s => Number(s.id) === Number(activeStoryId)) || null;
-  }, [activeStoryId, orderedStories]);
+    const fromStories = orderedStories.find(s => Number(s.id) === Number(activeStoryId));
+    if (fromStories) return fromStories;
+    const fromPosts = safeArray(posts).find(
+      (p: any) => isStoryFeedRow(p) && Number(p?.story_id ?? p?.id) === Number(activeStoryId)
+    );
+    if (fromPosts) return fromPosts as any;
+    const fromExtra = safeArray(extraFeedItems).find(
+      (item: any) =>
+        (item?.kind === 'story' || isStoryFeedRow(item?.data)) &&
+        Number(item?.data?.story_id ?? item?.data?.id) === Number(activeStoryId)
+    );
+    return (fromExtra?.data as any) || null;
+  }, [activeStoryId, orderedStories, posts, extraFeedItems]);
 
   const closeStoryViewer = useCallback(() => {
     setActiveStoryId(null);
@@ -3223,6 +3296,21 @@ const deleteStory = useCallback(async (storyId: number) => {
     });
 
     setStories(prev => prev.filter(story => Number(story.id) !== Number(storyId)));
+    setPosts(prev =>
+      safeArray(prev).filter(
+        (p: any) => !(isStoryFeedRow(p) && Number(p?.story_id ?? p?.id) === Number(storyId))
+      )
+    );
+    setExtraFeedItems(prev =>
+      safeArray(prev).filter(
+        (item: any) =>
+          !(
+            (item?.kind === 'story' || isStoryFeedRow(item?.data)) &&
+            Number(item?.data?.story_id ?? item?.data?.id) === Number(storyId)
+          )
+      )
+    );
+    void markFeedsDirtyByPrefix('home_feed:');
 
     setActiveStoryId(prev => (Number(prev) === Number(storyId) ? null : prev));
 
@@ -3673,23 +3761,6 @@ useEffect(() => {
   return () => window.removeEventListener('visibilitychange', onFocusOrVisible);
 }, []);
 
-// Freeze stories for current page session
-const frozenStoriesRef = useRef<any[] | null>(null);
-
-useEffect(() => {
-  if (
-    frozenStoriesRef.current === null &&
-    Array.isArray(orderedStories) &&
-    orderedStories.length > 0
-  ) {
-    frozenStoriesRef.current = getRotatedStories(
-      orderedStories,
-      currentUser,
-      feedRefreshSeedRef.current
-    );
-  }
-}, [orderedStories, currentUser]);
-
 // Rotated & ranked reels using TikTok-style algorithm:
 // - Views, reactions, comments weighted
 // - Exploration push for less popular videos
@@ -3711,44 +3782,41 @@ useEffect(() => {
   }
 }, [rotatedReels]);
 
+// Feed items (including stories) come directly from /api/feeds.ts
 const mixedFeedItems = useMemo(() => {
-  // Deduplicate posts by feed key first
   const seenKeys = new Set<string>();
-  const uniquePosts: PostType[] = [];
-  for (const post of safeArray(posts)) {
-    if (!post) continue;
-    const key = getFeedKey(post) || (post.id ? `${getFeedItemType(post)}:${post.id}` : null);
+  const postItems: Array<{ kind: 'post'; data: any; created_at: string }> = [];
+  const storyItems: Array<{ kind: 'story'; data: any; created_at: string }> = [];
+
+  for (const item of safeArray(posts)) {
+    if (!item) continue;
+    const key = getFeedKey(item) || (item.id ? `${getFeedItemType(item)}:${item.id}` : null);
     if (key) {
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
     }
-    uniquePosts.push(post);
+
+    if (isStoryFeedRow(item)) {
+      storyItems.push({
+        kind: 'story' as const,
+        data: item,
+        created_at: item?.created_at || '',
+      });
+    } else {
+      postItems.push({
+        kind: 'post' as const,
+        data: item,
+        created_at: item?.created_at || '',
+      });
+    }
   }
 
-  const postItems = uniquePosts.map((post) => ({
-    kind: 'post' as const,
-    data: post,
-    created_at: post?.created_at || '',
-  }));
-
-  const storyItems = safeArray(frozenStoriesRef.current || orderedStories || []).map((story) => ({
-    kind: 'story' as const,
-    data: story,
-    created_at: story?.created_at || '',
-  }));
-
-  const reelItems = safeArray(rotatedReels).map((reel) => ({
-    kind: 'reel' as const,
-    data: reel,
-    created_at: reel?.created_at || '',
-  }));
-
-  // Feed only displays videos originated from posts, not Reels
+  // Feed displays posts & stories submitted by /api/feeds.ts with strict video spacing
   return mixFeedWithStrictVideoSpacing(postItems, storyItems, [], {
     minSpacing: 3,
     firstVideoSlot: 2,
   });
-}, [posts, orderedStories, rotatedReels]);
+}, [posts]);
 
 // ============================================================================
 // ==================== ✅ END MIXED FEED ITEMS ✅ =============================
@@ -4745,7 +4813,6 @@ const handleMusicShareComplete = useCallback((destination: string, data?: any, t
 
 //===INFINITE SCROLL ===
       
-const [extraFeedItems, setExtraFeedItems] = useState<FeedItem[]>([]);
 const [feedNextCursor, setFeedNextCursor] = useState<string | null>(null);
 const [hasMoreFeed, setHasMoreFeed] = useState(true);
 const [feedLoadingMore, setFeedLoadingMore] = useState(false);
@@ -4774,6 +4841,14 @@ const loadMoreFeed = useCallback(async () => {
       .filter(Boolean)
       .slice(-250);
 
+    const seenFeedKeys = currentItems
+      .map((item: any) => {
+        const d = item?.data || item;
+        return d?.feed_key || getFeedKey(d);
+      })
+      .filter(Boolean)
+      .slice(-250);
+
     const oldestCreatedAt = currentItems
       .map((item: any) => String(item?.data?.created_at || item?.created_at || ""))
       .filter(Boolean)
@@ -4785,6 +4860,10 @@ const loadMoreFeed = useCallback(async () => {
       seed: String(feedSeedRef.current),
       seen: seenIds.join(","),
     });
+
+    if (seenFeedKeys.length > 0) {
+      params.set("seenKeys", seenFeedKeys.join(","));
+    }
 
     if (feedNextCursor || oldestCreatedAt) {
       params.set("cursor", feedNextCursor || oldestCreatedAt);
@@ -4800,11 +4879,14 @@ const loadMoreFeed = useCallback(async () => {
 
     if (!data?.success) return;
 
-    const incoming: FeedItem[] = (data.feed || []).map((post: any) => ({
-      kind: "post" as const,
-      data: post,
-      created_at: post.created_at,
-    }));
+    const incoming: FeedItem[] = (data.feed || []).map((raw: any) => {
+      const normalized = normalizeFeedRowToPost(raw);
+      return {
+        kind: isStoryFeedRow(normalized) ? ("story" as const) : ("post" as const),
+        data: normalized,
+        created_at: normalized.created_at,
+      };
+    });
 
     if (incoming.length === 0) {
       setHasMoreFeed(false);
@@ -5288,22 +5370,40 @@ const loadMoreFeed = useCallback(async () => {
     if (!requireAuth('Reacting to stories')) return;
     if (!currentUser) return;
 
+    const applyStoryReactionOptimistic = (story: any) => {
+      const currentReaction = story.my_reaction;
+      const isSameReaction = currentReaction === reaction;
+      return {
+        ...story,
+        my_reaction: isSameReaction ? null : reaction,
+        reactions_count: isSameReaction
+          ? Math.max(0, (story.reactions_count || 0) - 1)
+          : currentReaction
+          ? (story.reactions_count || 0)
+          : (story.reactions_count || 0) + 1,
+        liked_by_me: isSameReaction ? false : true,
+      };
+    };
+
     setStories(prev =>
-      prev.map(story => {
-        if (Number(story.id) !== Number(storyId)) return story;
-        
-        const currentReaction = story.my_reaction;
-        const isSameReaction = currentReaction === reaction;
-        
-        return {
-          ...story,
-          my_reaction: isSameReaction ? null : reaction,
-          reactions_count: isSameReaction 
-            ? Math.max(0, (story.reactions_count || 0) - 1)
-            : (story.reactions_count || 0) + 1,
-          liked_by_me: isSameReaction ? false : true,
-        };
-      })
+      prev.map(story =>
+        Number(story.id) === Number(storyId) ? applyStoryReactionOptimistic(story) : story
+      )
+    );
+    setPosts(prev =>
+      safeArray(prev).map((p: any) =>
+        isStoryFeedRow(p) && Number(p?.story_id ?? p?.id) === Number(storyId)
+          ? applyStoryReactionOptimistic(p)
+          : p
+      )
+    );
+    setExtraFeedItems(prev =>
+      safeArray(prev).map((item: any) =>
+        (item?.kind === 'story' || isStoryFeedRow(item?.data)) &&
+        Number(item?.data?.story_id ?? item?.data?.id) === Number(storyId)
+          ? { ...item, data: applyStoryReactionOptimistic(item.data) }
+          : item
+      )
     );
 
     try {
@@ -5322,19 +5422,33 @@ const loadMoreFeed = useCallback(async () => {
 
       if (response?.story) {
         const updatedStory = normalizeStory(response.story, currentUser);
+        const applyServerStoryReaction = (story: any) => ({
+          ...story,
+          my_reaction: updatedStory.my_reaction,
+          reactions_count: updatedStory.reactions_count,
+          reaction_breakdown: updatedStory.reaction_breakdown || {},
+          liked_by_me: Boolean(updatedStory.my_reaction),
+        });
         
         setStories(prev =>
-          prev.map(story => {
-            if (Number(story.id) !== Number(storyId)) return story;
-            
-            return {
-              ...story,
-              my_reaction: updatedStory.my_reaction,
-              reactions_count: updatedStory.reactions_count,
-              reaction_breakdown: updatedStory.reaction_breakdown || {},
-              liked_by_me: Boolean(updatedStory.my_reaction),
-            };
-          })
+          prev.map(story =>
+            Number(story.id) === Number(storyId) ? applyServerStoryReaction(story) : story
+          )
+        );
+        setPosts(prev =>
+          safeArray(prev).map((p: any) =>
+            isStoryFeedRow(p) && Number(p?.story_id ?? p?.id) === Number(storyId)
+              ? applyServerStoryReaction(p)
+              : p
+          )
+        );
+        setExtraFeedItems(prev =>
+          safeArray(prev).map((item: any) =>
+            (item?.kind === 'story' || isStoryFeedRow(item?.data)) &&
+            Number(item?.data?.story_id ?? item?.data?.id) === Number(storyId)
+              ? { ...item, data: applyServerStoryReaction(item.data) }
+              : item
+          )
         );
       }
 
@@ -5513,6 +5627,7 @@ const createStory = useCallback(async (storyData: Partial<Story> & {
     }
     
     setStories(prev => [newStory, ...safeArray(prev)]);
+    void markFeedsDirtyByPrefix('home_feed:');
     
     try {
       const cached = readStoriesCache();
@@ -11855,17 +11970,21 @@ const handleShareComplete = useCallback(
                 : s
             )
           );
-          if (frozenStoriesRef.current) {
-            frozenStoriesRef.current = frozenStoriesRef.current.map((s: any) =>
-              Number(s.id) === targetPostId || Number(s.story_id) === targetPostId
+          setExtraFeedItems((prev) =>
+            safeArray(prev).map((item: any) =>
+              (item?.kind === 'story' || isStoryFeedRow(item?.data)) &&
+              (Number(item?.data?.id) === targetPostId || Number(item?.data?.story_id) === targetPostId)
                 ? {
-                    ...s,
-                    shares: Math.max(safeNumber(s.shares) + 1, nextSharesCount),
-                    shares_count: Math.max(safeNumber(s.shares_count ?? s.shares) + 1, nextSharesCount),
+                    ...item,
+                    data: {
+                      ...item.data,
+                      shares: Math.max(safeNumber(item.data.shares) + 1, nextSharesCount),
+                      shares_count: Math.max(safeNumber(item.data.shares_count ?? item.data.shares) + 1, nextSharesCount),
+                    },
                   }
-                : s
-            );
-          }
+                : item
+            )
+          );
         }
       }
 
@@ -13375,7 +13494,7 @@ return (
                   setActiveAdTab('analytics');
                   setSelectedPostForAd(null);
                 }}
-                userPosts={posts.filter(p => Number(p.user_id) === Number(currentUser?.id))}
+                userPosts={posts.filter(p => !isStoryFeedRow(p) && Number(p.user_id) === Number(currentUser?.id))}
                 onCreateCampaign={createAdCampaign}
                 currentUser={currentUser}
                 initialPost={selectedPostForAd}
@@ -13685,11 +13804,21 @@ return (
       setStories(prev =>
         prev.map(s => Number(s.id) === Number(activeStoryCommentId) ? { ...s, comments_count: count } : s)
       );
-      if (frozenStoriesRef.current) {
-        frozenStoriesRef.current = frozenStoriesRef.current.map((s: any) =>
-          Number(s.id) === Number(activeStoryCommentId) ? { ...s, comments_count: count } : s
-        );
-      }
+      setPosts(prev =>
+        safeArray(prev).map((p: any) =>
+          isStoryFeedRow(p) && Number(p?.story_id ?? p?.id) === Number(activeStoryCommentId)
+            ? { ...p, comments_count: count }
+            : p
+        )
+      );
+      setExtraFeedItems(prev =>
+        safeArray(prev).map((item: any) =>
+          (item?.kind === 'story' || isStoryFeedRow(item?.data)) &&
+          Number(item?.data?.story_id ?? item?.data?.id) === Number(activeStoryCommentId)
+            ? { ...item, data: { ...item.data, comments_count: count } }
+            : item
+        )
+      );
     }}
   />
 )}

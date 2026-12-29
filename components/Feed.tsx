@@ -12199,11 +12199,19 @@ export const Feed = memo(({
     const rawList = (items && items.length > 0)
       ? items
       : (feedItemsProp && feedItemsProp.length > 0)
-      ? feedItemsProp.map((item: any) => ({
-          kind: "post" as const,
-          data: item,
-          created_at: item.created_at,
-        }))
+      ? feedItemsProp.map((item: any) => {
+          const isDirectStory =
+            (item?.source === "story" ||
+              item?.item_type === "story" ||
+              String(item?.feed_key || "").startsWith("story:")) &&
+            item?.source !== "story_share" &&
+            item?.item_type !== "story_share";
+          return {
+            kind: isDirectStory ? ("story" as const) : ("post" as const),
+            data: item,
+            created_at: item.created_at,
+          };
+        })
       : [];
 
     const seenKeys = new Set<string>();
@@ -12318,7 +12326,13 @@ export const Feed = memo(({
         </div>
       )}
       {paginatedFeedItems.map((item, index) => {
-        if (item.kind === "story") {
+        const isDirectStoryItem =
+          item.kind === "story" ||
+          ((item.data?.source === "story" || item.data?.item_type === "story") &&
+            item.data?.source !== "story_share" &&
+            item.data?.item_type !== "story_share");
+
+        if (isDirectStoryItem) {
           return (
             <FeedStoryCard
               key={`story-${item.data.id}-${index}`}

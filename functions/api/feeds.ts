@@ -1533,6 +1533,244 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
     `;
 
     // ============================================================
+    // 1g) STORIES (direct feed items from stories table)
+    // ============================================================
+    const whereStories: string[] = [];
+    const bindsStories: any[] = [];
+
+    if (cursor && cursor.trim()) {
+      whereStories.push(`st.created_at < ?`);
+      bindsStories.push(cursor.trim());
+    }
+    if (seen.length > 0) {
+      whereStories.push(`st.id NOT IN (${seen.map(() => "?").join(",")})`);
+      bindsStories.push(...seen);
+    }
+    if (seenKeys.length > 0) {
+      whereStories.push(
+        `('story:' || CAST(st.id AS TEXT)) NOT IN (${seenKeys.map(() => "?").join(",")})`
+      );
+      bindsStories.push(...seenKeys);
+    }
+
+    const whereStoriesSql = whereStories.length
+      ? `WHERE ${whereStories.join(" AND ")}`
+      : "";
+
+    const baseSelectStories = `
+      SELECT
+        'story' AS source,
+        'story' AS item_type,
+
+        st.id AS id,
+        ('story:' || CAST(st.id AS TEXT)) AS feed_key,
+
+        st.created_at AS created_at,
+        NULL AS updated_at,
+
+        NULL AS post_id,
+        NULL AS shared_post_id,
+        st.id AS story_id,
+        NULL AS reel_id,
+        NULL AS song_id2,
+        NULL AS event_id,
+        NULL AS group_post_id,
+        NULL AS product_id2,
+
+        st.user_id AS user_id,
+        st.user_id AS owner_id,
+        'user_id' AS owner_field,
+        COALESCE(u.username, 'user') AS username,
+        CASE
+          WHEN u.name IS NOT NULL AND trim(u.name) != '' AND lower(trim(u.name)) != 'user' THEN trim(u.name)
+          WHEN u.username IS NOT NULL AND trim(u.username) != '' THEN trim(u.username)
+          ELSE 'User'
+        END AS name,
+        CASE
+          WHEN u.name IS NOT NULL AND trim(u.name) != '' AND lower(trim(u.name)) != 'user' THEN trim(u.name)
+          WHEN u.username IS NOT NULL AND trim(u.username) != '' THEN trim(u.username)
+          ELSE 'User'
+        END AS author_name,
+        u.name AS author_full_name,
+        u.username AS author_username,
+        CASE
+          WHEN u.profile_image_url LIKE 'data:%' THEN NULL
+          WHEN length(u.profile_image_url) > 300 THEN NULL
+          ELSE u.profile_image_url
+        END AS profile_image_url,
+        CASE
+          WHEN u.profile_image_url LIKE 'data:%' THEN NULL
+          WHEN length(u.profile_image_url) > 300 THEN NULL
+          ELSE u.profile_image_url
+        END AS avatar_url,
+        CASE
+          WHEN u.profile_image_url LIKE 'data:%' THEN NULL
+          WHEN length(u.profile_image_url) > 300 THEN NULL
+          ELSE u.profile_image_url
+        END AS author_image,
+        COALESCE(u.is_verified, 0) AS is_verified,
+        COALESCE(u.is_verified, 0) AS author_is_verified,
+        COALESCE(u.role, 'user') AS role,
+
+        COALESCE(st.text_content, '') AS content,
+        COALESCE(st.text_content, '') AS description,
+        st.text_content AS text_content,
+        'public' AS visibility,
+
+        (SELECT COUNT(*) FROM story_views sv WHERE sv.story_id = st.id) AS views,
+        (SELECT COUNT(*) FROM story_views sv WHERE sv.story_id = st.id) AS views_count,
+        EXISTS(
+          SELECT 1 FROM story_views sv2 WHERE sv2.story_id = st.id AND sv2.user_id = ?
+        ) AS viewed_by_me,
+
+        (SELECT COUNT(*) FROM story_shares ss WHERE ss.story_id = st.id) AS shares,
+        (SELECT COUNT(*) FROM story_shares ss WHERE ss.story_id = st.id) AS shares_count,
+
+        st.background_style AS colours,
+        st.background_style AS background,
+        st.background_style AS background_style,
+        NULL AS background_color,
+        NULL AS background_image_url,
+
+        CASE
+          WHEN st.media_url LIKE 'data:%' THEN NULL
+          WHEN length(st.media_url) > 300 THEN NULL
+          ELSE st.media_url
+        END AS media_url,
+
+        st.type AS media_type,
+        st.type AS story_type,
+
+        CASE
+          WHEN st.media_urls LIKE 'data:%' THEN NULL
+          WHEN length(st.media_urls) > 5000 THEN NULL
+          ELSE st.media_urls
+        END AS media_urls,
+
+        CASE
+          WHEN length(st.media_types) > 5000 THEN NULL
+          ELSE st.media_types
+        END AS media_types,
+
+        CASE
+          WHEN length(st.media_meta) > 100000 THEN NULL
+          ELSE st.media_meta
+        END AS media_meta,
+
+        st.music_url AS music_url,
+        st.music_title AS music_title,
+        st.music_duration AS music_duration,
+        st.music_start AS music_start,
+        st.music_end AS music_end,
+        st.effect_id AS effect_id,
+        st.duration AS duration,
+        st.expires_at AS expires_at,
+
+        (SELECT COUNT(*) FROM story_comments sc WHERE sc.story_id = st.id AND COALESCE(sc.is_deleted, 0) = 0) AS comments_count,
+
+        (SELECT COUNT(*) FROM story_reactions sr WHERE sr.story_id = st.id) AS reactions_count,
+        (SELECT COUNT(*) FROM story_reactions sr WHERE sr.story_id = st.id) AS likes_count,
+        (SELECT sr.reaction FROM story_reactions sr WHERE sr.story_id = st.id AND sr.user_id = ? LIMIT 1) AS my_reaction,
+        CASE
+          WHEN EXISTS(SELECT 1 FROM story_reactions sr_me WHERE sr_me.story_id = st.id AND sr_me.user_id = ?) THEN 1
+          ELSE 0
+        END AS liked_by_me,
+
+        (
+          SELECT COALESCE(u2.name, u2.username, '')
+          FROM story_reactions sr2
+          JOIN users u2 ON u2.id = sr2.user_id
+          WHERE sr2.story_id = st.id
+          ORDER BY sr2.created_at DESC, sr2.id DESC
+          LIMIT 1
+        ) AS reactor_name,
+
+        (
+          SELECT json_group_array(
+            json_object(
+              'user_id', x.user_id,
+              'type', x.type,
+              'name', x.name,
+              'profile_image_url', x.profile_image_url
+            )
+          )
+          FROM (
+            SELECT
+              sr3.user_id AS user_id,
+              LOWER(COALESCE(sr3.reaction, 'like')) AS type,
+              COALESCE(u3.name, u3.username, '') AS name,
+              CASE
+                WHEN u3.profile_image_url LIKE 'data:%' THEN NULL
+                WHEN length(u3.profile_image_url) > 300 THEN NULL
+                ELSE u3.profile_image_url
+              END AS profile_image_url
+            FROM story_reactions sr3
+            LEFT JOIN users u3 ON u3.id = sr3.user_id
+            WHERE sr3.story_id = st.id
+            ORDER BY sr3.created_at DESC, sr3.id DESC
+            LIMIT 30
+          ) x
+        ) AS reactions_preview,
+
+        (
+          SELECT json_group_array(
+            json_object('type', t.type, 'count', t.c)
+          )
+          FROM (
+            SELECT LOWER(COALESCE(reaction, 'like')) AS type, COUNT(*) AS c
+            FROM story_reactions
+            WHERE story_id = st.id
+            GROUP BY LOWER(COALESCE(reaction, 'like'))
+            ORDER BY c DESC
+          ) t
+        ) AS reactions_by_type,
+
+        CASE
+          WHEN st.type = 'video' THEN st.media_url
+          WHEN st.media_url LIKE '%.mp4%' OR st.media_url LIKE '%.webm%' OR st.media_url LIKE '%.mov%' OR st.media_url LIKE '%.m4v%' THEN st.media_url
+          ELSE NULL
+        END AS video_url,
+        NULL AS caption,
+        st.music_title AS song_name,
+        st.music_url AS audio_url,
+        COALESCE(st.music_start, 0) AS audio_start,
+        COALESCE(st.music_end, 15) AS audio_end,
+        NULL AS location,
+        NULL AS sound_key,
+        NULL AS sound_id,
+
+        NULL AS song_title, NULL AS song_artist_name, NULL AS song_album_name,
+        NULL AS song_cover_image_url, NULL AS song_duration_seconds,
+        NULL AS song_genre, NULL AS song_likes_count, NULL AS song_plays_count,
+
+        NULL AS event_date, NULL AS event_description,
+        NULL AS attending_count, NULL AS interested_count,
+        NULL AS my_rsvp_status,
+
+        st.type AS type,
+        'story' AS post_type,
+        'story' AS kind,
+        json_object(
+          'kind', 'story',
+          'type', 'story',
+          'story_id', st.id,
+          'story_type', st.type,
+          'effect_id', COALESCE(st.effect_id, 'none'),
+          'duration', COALESCE(st.duration, 60)
+        ) AS meta,
+
+        NULL AS shared_post,
+        NULL AS shared_product,
+        NULL AS shared_song,
+        NULL AS shared_event,
+        NULL AS shared_story,
+
+        NULL AS group_id, NULL AS group_name, NULL AS group_image
+      FROM stories st
+      LEFT JOIN users u ON u.id = st.user_id
+    `;
+
+    // ============================================================
     // 2) SONGS
     // ============================================================
     const whereSongs: string[] = [];
@@ -2566,6 +2804,22 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
       console.warn("freshStoryShares fallback:", err);
     }
 
+    const storyFreshLimit = Math.max(2, Math.min(8, Math.ceil(limit * 0.14)));
+    let freshStories: any[] = [];
+    try {
+      const res = await env.DB.prepare(
+        `${baseSelectStories} ${whereStoriesSql}
+         ORDER BY CASE WHEN EXISTS(SELECT 1 FROM story_views sv_ord WHERE sv_ord.story_id = st.id AND sv_ord.user_id = ?) THEN 1 ELSE 0 END ASC,
+                  st.created_at DESC
+         LIMIT ?`
+      )
+        .bind(reactionUserId, reactionUserId, reactionUserId, ...bindsStories, reactionUserId, storyFreshLimit)
+        .all();
+      freshStories = Array.isArray(res?.results) ? res.results : [];
+    } catch (err) {
+      console.warn("freshStories fallback:", err);
+    }
+
     const freshSongsRes = await env.DB.prepare(
       `${baseSelectSongs} ${whereSongsSql} ORDER BY s.created_at DESC LIMIT ?`
     )
@@ -2635,6 +2889,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
     let exploreSongShares: any[] = [];
     let exploreEventShares: any[] = [];
     let exploreStoryShares: any[] = [];
+    let exploreStories: any[] = [];
     let exploreSongs: any[] = [];
     let exploreEvents: any[] = [];
     let exploreGroupPosts: any[] = [];
@@ -2695,6 +2950,16 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
           .bind(...bindsStoryShares, exploreCount)
           .all();
         exploreStoryShares = Array.isArray(res?.results) ? res.results : [];
+      } catch {}
+
+      try {
+        const storyExploreLimit = Math.max(1, Math.min(4, Math.ceil(exploreCount * 0.15)));
+        const res = await env.DB.prepare(
+          `${baseSelectStories} ${whereStoriesSql} ORDER BY RANDOM() LIMIT ?`
+        )
+          .bind(reactionUserId, reactionUserId, reactionUserId, ...bindsStories, storyExploreLimit)
+          .all();
+        exploreStories = Array.isArray(res?.results) ? res.results : [];
       } catch {}
 
       const exploreSongsRes = await env.DB.prepare(
@@ -2774,6 +3039,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
       ...freshSongShares,
       ...freshEventShares,
       ...freshStoryShares,
+      ...freshStories,
       ...freshSongs,
       ...freshEvents,
       ...freshGroupPosts,
@@ -2786,6 +3052,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
       ...exploreSongShares,
       ...exploreEventShares,
       ...exploreStoryShares,
+      ...exploreStories,
       ...exploreSongs,
       ...exploreEvents,
       ...exploreGroupPosts,
@@ -2819,10 +3086,16 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
     const mixed = seededShuffle(merged, seed);
     const isFirstPage = !cursor || !cursor.trim();
 
-    let orderedRaw = mixed;
+    // Separate direct story items from regular feed items and interleave smoothly
+    // so stories are never back-to-back and never crowd the top slot.
+    const isDirectStoryRow = (row: any) =>
+      String(row?.source || "") === "story" || String(row?.item_type || "") === "story";
+
+    const storyRows = mixed.filter(isDirectStoryRow);
+    let nonStoryRows = mixed.filter((row: any) => !isDirectStoryRow(row));
 
     if (isFirstPage && pinPostId > 0) {
-      const pinnedIndex = mixed.findIndex(
+      const pinnedIndex = nonStoryRows.findIndex(
         (item: any) =>
           String(item?.source) === "post" &&
           Number(item?.id) === pinPostId &&
@@ -2830,9 +3103,43 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
       );
 
       if (pinnedIndex >= 0) {
-        const pinnedItem = mixed[pinnedIndex];
-        const rest = mixed.filter((_: any, i: number) => i !== pinnedIndex);
-        orderedRaw = [pinnedItem, ...rest];
+        const pinnedItem = nonStoryRows[pinnedIndex];
+        const rest = nonStoryRows.filter((_: any, i: number) => i !== pinnedIndex);
+        nonStoryRows = [pinnedItem, ...rest];
+      }
+    }
+
+    const maxStoriesInPage = Math.max(2, Math.min(storyRows.length, Math.ceil(limit * 0.2)));
+    const selectedStories = storyRows.slice(0, maxStoriesInPage);
+    const storySpacing = Math.max(4, Math.floor(limit / (selectedStories.length + 1)));
+
+    const orderedRaw: any[] = [];
+    let nonStoryIdx = 0;
+    let storyIdx = 0;
+    let sinceLastStory = 0;
+    const firstStoryOffset = Math.min(3, nonStoryRows.length);
+
+    while (orderedRaw.length < limit && (nonStoryIdx < nonStoryRows.length || storyIdx < selectedStories.length)) {
+      const lastWasStory = orderedRaw.length > 0 && isDirectStoryRow(orderedRaw[orderedRaw.length - 1]);
+      const readyForFirst = orderedRaw.length >= firstStoryOffset;
+      const shouldInsertStory =
+        storyIdx < selectedStories.length &&
+        !lastWasStory &&
+        ((readyForFirst && sinceLastStory >= storySpacing) ||
+          (orderedRaw.length === firstStoryOffset && storyIdx === 0) ||
+          nonStoryIdx >= nonStoryRows.length);
+
+      if (shouldInsertStory) {
+        orderedRaw.push(selectedStories[storyIdx++]);
+        sinceLastStory = 0;
+      } else if (nonStoryIdx < nonStoryRows.length) {
+        orderedRaw.push(nonStoryRows[nonStoryIdx++]);
+        sinceLastStory++;
+      } else if (storyIdx < selectedStories.length) {
+        orderedRaw.push(selectedStories[storyIdx++]);
+        sinceLastStory = 0;
+      } else {
+        break;
       }
     }
 
@@ -2905,11 +3212,25 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
 
       const resolvedLinkPreview = extractLinkPreviewFromRow(item);
 
+      const isStoryItem =
+        String(item?.source || "") === "story" || String(item?.item_type || "") === "story";
+
+      const parseJsonArrSafe = (raw: any) => {
+        if (Array.isArray(raw)) return raw;
+        if (typeof raw === "string") {
+          try {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) return parsed;
+          } catch {}
+        }
+        return [];
+      };
+
       const normalized: any = {
         ...item,
         ...normMedia,
-        media_url: resolvedColours && !hasRealMedia ? null : normMedia.media_url,
-        media_urls: resolvedColours && !hasRealMedia ? [] : normMedia.media_urls,
+        media_url: !isStoryItem && resolvedColours && !hasRealMedia ? null : normMedia.media_url,
+        media_urls: !isStoryItem && resolvedColours && !hasRealMedia ? [] : normMedia.media_urls,
         colours: resolvedColours,
         background: resolvedColours,
         background_style: resolvedColours,
@@ -2924,6 +3245,60 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
         comments_count: Number(item?.comments_count ?? 0),
         reactions_count: Number(item?.reactions_count ?? 0),
       };
+
+      if (isStoryItem) {
+        const storyIdNum = Number(item?.story_id ?? item?.id ?? 0);
+        const storyMediaType =
+          item?.story_type === "text" || item?.story_type === "image" || item?.story_type === "video"
+            ? item.story_type
+            : item?.type === "text" || item?.type === "image" || item?.type === "video"
+            ? item.type
+            : normMedia.media[0]?.type === "video"
+            ? "video"
+            : hasRealMedia
+            ? "image"
+            : "text";
+
+        normalized.id = storyIdNum;
+        normalized.story_id = storyIdNum;
+        normalized.source = "story";
+        normalized.item_type = "story";
+        normalized.post_type = "story";
+        normalized.kind = "story";
+        normalized.feed_key = `story:${storyIdNum}`;
+        normalized.type = storyMediaType;
+        normalized.story_type = storyMediaType;
+        normalized.media_type = storyMediaType;
+        normalized.text_content = typeof item?.text_content === "string" ? item.text_content : (item?.content ?? "");
+        normalized.content = normalized.text_content;
+        normalized.background_style = typeof item?.background_style === "string" ? item.background_style : (resolvedColours || "");
+        normalized.music_url = isHttpUrl(item?.music_url) ? String(item.music_url).trim() : null;
+        normalized.music_title = typeof item?.music_title === "string" ? item.music_title : null;
+        normalized.music_start = Number.isFinite(Number(item?.music_start)) ? Number(item.music_start) : 0;
+        normalized.music_end = item?.music_end !== null && item?.music_end !== undefined && Number.isFinite(Number(item.music_end))
+          ? Number(item.music_end)
+          : null;
+        normalized.music_duration = Number.isFinite(Number(item?.music_duration)) ? Number(item.music_duration) : 0;
+        normalized.effect_id = typeof item?.effect_id === "string" && item.effect_id.trim() ? item.effect_id.trim() : "none";
+        normalized.duration = clamp(Number(item?.duration ?? 60) || 60, 1, 90);
+        normalized.expires_at = item?.expires_at ?? null;
+        normalized.views = Number(item?.views_count ?? item?.views ?? 0);
+        normalized.views_count = Number(item?.views_count ?? item?.views ?? 0);
+        normalized.viewed_by_me = Boolean(item?.viewed_by_me);
+        normalized.shares = Number(item?.shares_count ?? item?.shares ?? 0);
+        normalized.shares_count = Number(item?.shares_count ?? item?.shares ?? 0);
+        normalized.likes_count = Number(item?.reactions_count ?? item?.likes_count ?? 0);
+        normalized.liked_by_me = Boolean(item?.liked_by_me || item?.my_reaction);
+        normalized.my_reaction = item?.my_reaction ?? null;
+        normalized.reactions_preview = parseJsonArrSafe(item?.reactions_preview);
+        normalized.reactions_by_type = parseJsonArrSafe(item?.reactions_by_type);
+        normalized.media_count = Array.isArray(normMedia.media) ? normMedia.media.length : 0;
+        normalized.author_name = authorObj.name;
+        normalized.author_full_name = item?.author_full_name || authorObj.name;
+        normalized.author_username = authorObj.username;
+        normalized.author_image = authorObj.profile_image_url;
+        normalized.author_is_verified = isVerified;
+      }
 
       if (item?.meta) {
         let metaObj = item.meta;
@@ -3413,6 +3788,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
             songShares: freshSongShares.length,
             eventShares: freshEventShares.length,
             storyShares: freshStoryShares.length,
+            stories: freshStories.length,
             songs: freshSongs.length,
             events: freshEvents.length,
             groupPosts: freshGroupPosts.length,
@@ -3427,6 +3803,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
             songShares: exploreSongShares.length,
             eventShares: exploreEventShares.length,
             storyShares: exploreStoryShares.length,
+            stories: exploreStories.length,
             songs: exploreSongs.length,
             events: exploreEvents.length,
             groupPosts: exploreGroupPosts.length,
