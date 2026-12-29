@@ -1,4 +1,5 @@
 import type { PagesFunction } from '@cloudflare/workers-types';
+import { purgeContentAnalytics } from '../../utils/_contentAnalytics';
 
 type Env = { DB: D1Database };
 
@@ -255,6 +256,8 @@ export const onRequestDelete: PagesFunction<Env> = async ({ request, params, env
       env.DB.prepare(`DELETE FROM reel_comments WHERE reel_id = ?`).bind(reelId),
       env.DB.prepare(`DELETE FROM reels WHERE id = ?`).bind(reelId),
     ]);
+
+    await purgeContentAnalytics(env, 'reel', reelId);
 
     return json({
       success: true,

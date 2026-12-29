@@ -6,6 +6,8 @@ import { VerifiedBadge } from './VerifiedBadge';
 import { CommentActionModal, useCommentLongPress } from './CommentActionModal';
 import { getNetworkCondition } from '../utils/adaptivePlayback';
 import { postViewTracker } from '../utils/smartCaches';
+import { trackMediaWatch } from '../utils/engagementTracker';
+import { ContentInsightsModal } from './ContentInsightsModal';
 
 // ==================== SHARED BUTTON CLASSES ====================
 const reelGlassButton =
@@ -2050,9 +2052,10 @@ const ReelThumbnail: React.FC<{
 const ReelOwnerMenu: React.FC<{
   isOpen: boolean;
   onClose: () => void;
+  onInsights?: () => void;
   onEdit: () => void;
   onDelete: () => void;
-}> = ({ isOpen, onClose, onEdit, onDelete }) => {
+}> = ({ isOpen, onClose, onInsights, onEdit, onDelete }) => {
   if (!isOpen) return null;
 
   return (
@@ -2062,6 +2065,21 @@ const ReelOwnerMenu: React.FC<{
         onClick={(e) => e.stopPropagation()}
       >
         <div className="w-12 h-1.5 bg-white/20 rounded-full mx-auto mb-5"></div>
+
+        {onInsights && (
+          <button
+            onClick={onInsights}
+            className="w-full mb-3 flex items-center gap-4 px-4 py-4 rounded-2xl bg-white/5 border border-white/10 text-white"
+          >
+            <div className="w-11 h-11 rounded-full bg-[#38BDF8]/15 flex items-center justify-center text-[#38BDF8]">
+              <i className="fas fa-chart-bar"></i>
+            </div>
+            <div className="text-left">
+              <p className="font-bold text-sm">View Insights</p>
+              <p className="text-white/50 text-xs">Views, watch time, engagement &amp; audience</p>
+            </div>
+          </button>
+        )}
 
         <button
           onClick={onEdit}
@@ -2266,6 +2284,7 @@ export const ReelsFeed: React.FC<ReelsFeedProps> = ({
   const [selectedSoundData, setSelectedSoundData] = useState<Sound | null>(null);
   const [showReelMenu, setShowReelMenu] = useState(false);
   const [menuReelId, setMenuReelId] = useState<number | null>(null);
+  const [insightsReel, setInsightsReel] = useState<Reel | null>(null);
   const [editingReel, setEditingReel] = useState<Reel | null>(null);
   const [editingReelCaption, setEditingReelCaption] = useState('');
   const [editingReelLocation, setEditingReelLocation] = useState('');
@@ -3948,6 +3967,18 @@ useEffect(() => {
                           });
                         }
                       }}
+                      onPause={(e) => {
+                        const ownerId = Number(author?.id ?? (reel as any).user_id ?? (reel as any).userId ?? 0);
+                        if (Number(currentUser?.id || 0) === ownerId) return;
+                        const v = e.currentTarget;
+                        trackMediaWatch('reel', reel.id, currentUser?.id, v.currentTime, v.duration, false);
+                      }}
+                      onEnded={(e) => {
+                        const ownerId = Number(author?.id ?? (reel as any).user_id ?? (reel as any).userId ?? 0);
+                        if (Number(currentUser?.id || 0) === ownerId) return;
+                        const v = e.currentTarget;
+                        trackMediaWatch('reel', reel.id, currentUser?.id, v.duration || v.currentTime, v.duration, true);
+                      }}
                       onSeeked={() => {}}
                       onError={() => {
                         const fallback720 = videoSources.medium || videoSources.low;
@@ -4225,9 +4256,29 @@ useEffect(() => {
           setShowReelMenu(false);
           setMenuReelId(null);
         }}
+        onInsights={() => {
+          const target = reels.find((r) => Number(r.id) === Number(menuReelId)) || null;
+          setShowReelMenu(false);
+          setMenuReelId(null);
+          if (target) {
+            stopActivePlayback();
+            setInsightsReel(target);
+          }
+        }}
         onEdit={openEditReel}
         onDelete={handleDeleteOwnedReel}
       />
+
+      {insightsReel && currentUser?.id && (
+        <ContentInsightsModal
+          isOpen={Boolean(insightsReel)}
+          onClose={() => setInsightsReel(null)}
+          contentType="reel"
+          contentId={insightsReel.id}
+          currentUserId={currentUser.id}
+          title={insightsReel.caption || (insightsReel as any).song_name || 'Reel'}
+        />
+      )}
 
       <EditReelModal
         reel={editingReel}

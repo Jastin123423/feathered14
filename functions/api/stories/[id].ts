@@ -1,11 +1,12 @@
 import type { PagesFunction } from "@cloudflare/workers-types";
+import { purgeContentAnalytics } from "../../utils/_contentAnalytics";
 
 type Env = { DB: D1Database };
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET,POST,DELETE,OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, x-user-id",
 };
 
 export const onRequestOptions: PagesFunction = async () =>
@@ -55,6 +56,8 @@ export const onRequestDelete: PagesFunction<Env> = async ({ request, env, params
       env.DB.prepare(`DELETE FROM story_reactions WHERE story_id = ?`).bind(storyId),
       env.DB.prepare(`DELETE FROM stories WHERE id = ?`).bind(storyId),
     ]);
+
+    await purgeContentAnalytics(env, "story", storyId);
 
     return json({ success: true, deleted: true, id: storyId });
   } catch (err: any) {

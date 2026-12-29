@@ -14,6 +14,7 @@ import {
 import { CommentActionModal, useCommentLongPress } from './CommentActionModal';
 import { PostMenu } from './Post/PostMenu';
 import { apiFetch, shareSong } from '../utils/api';
+import { trackMediaWatch } from '../utils/engagementTracker';
 
 /* =========================================================
    CONSTANTS & DEFAULTS
@@ -1634,7 +1635,24 @@ useEffect(() => {
       if (!isNaN(audio.duration)) setDuration(audio.duration);
     };
     const setAudioTime = () => setCurrentTime(audio.currentTime);
+    const reportSongListen = (completed: boolean) => {
+      if (!currentTrack || currentTrack.type !== 'music') return;
+      const trackId = Number(currentTrack.id);
+      if (!Number.isFinite(trackId) || trackId <= 0) return;
+      const uploaderId = Number((currentTrack as any).uploaderId ?? (currentTrack as any).uploader_id ?? 0);
+      if (currentUser?.id && uploaderId && Number(currentUser.id) === uploaderId) return;
+      const played = completed
+        ? (Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : audio.currentTime)
+        : audio.currentTime;
+      trackMediaWatch('song', trackId, currentUser?.id, played, audio.duration, completed);
+    };
+    const handlePause = () => {
+      if (audio.currentTime >= 2 && !audio.ended) {
+        reportSongListen(false);
+      }
+    };
     const handleEnded = () => {
+      reportSongListen(true);
       if (isRepeating) {
         audio.currentTime = 0;
         audio.play();
@@ -1646,6 +1664,7 @@ useEffect(() => {
 
     audio.addEventListener('loadeddata', setAudioData);
     audio.addEventListener('timeupdate', setAudioTime);
+    audio.addEventListener('pause', handlePause);
     audio.addEventListener('ended', handleEnded);
     audio.addEventListener('error', handleError);
 
@@ -1698,10 +1717,11 @@ useEffect(() => {
     return () => {
       audio.removeEventListener('loadeddata', setAudioData);
       audio.removeEventListener('timeupdate', setAudioTime);
+      audio.removeEventListener('pause', handlePause);
       audio.removeEventListener('ended', handleEnded);
       audio.removeEventListener('error', handleError);
     };
-  }, [currentTrack, isPlaying, onNext, isRepeating, volume]);
+  }, [currentTrack, isPlaying, onNext, isRepeating, volume, currentUser?.id]);
 
   useEffect(() => {
     if (audioRef.current) {

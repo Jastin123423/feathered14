@@ -2,7 +2,9 @@ import React, { useState, useRef, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { performPostAction } from "../../postActionRegistry";
 import { EditPostModal } from "./EditPostModal";
-import { Edit, Trash2, Share2, Flag, AlertCircle, Loader2, ArrowLeft, Link2, Check } from "lucide-react";
+import { ContentInsightsModal } from "../ContentInsightsModal";
+import type { TrackableContentType } from "../../utils/engagementTracker";
+import { Edit, Trash2, Share2, Flag, AlertCircle, Loader2, ArrowLeft, Link2, Check, BarChart3 } from "lucide-react";
 
 export type PostMenuProps = {
   item: any;
@@ -25,6 +27,7 @@ export const PostMenu: React.FC<PostMenuProps> = ({
 }) => {
   const [open, setOpen] = useState(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const [isInsightsModalOpen, setIsInsightsModalOpen] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -32,7 +35,14 @@ export const PostMenu: React.FC<PostMenuProps> = ({
   const itemId = item.id || item.post_id || item.event_id || item.song_id;
   const currentUserId = currentUser ? Number(currentUser.id) : null;
   const itemOwnerId = Number(
-    item.user_id ?? item.creator_id ?? item.author_id ?? item.userId ?? item.author?.id ?? 0
+    item.user_id ??
+      item.uploader_id ??
+      item.uploaderId ??
+      item.creator_id ??
+      item.author_id ??
+      item.userId ??
+      item.author?.id ??
+      0
   );
 
   const isOwner = Boolean(currentUserId && currentUserId === itemOwnerId);
@@ -44,6 +54,18 @@ export const PostMenu: React.FC<PostMenuProps> = ({
     Boolean(item.seller_id) ||
     Boolean(item.main_price !== undefined || item.price !== undefined);
   const isStory = item.type === "story" || Boolean(item.story_id);
+  const isGroupPost = item.type === "group_post" || Boolean(item.group_id);
+  const isReel = item.type === "reel";
+  const insightsContentType: TrackableContentType | null = isSong
+    ? "song"
+    : isStory
+      ? "story"
+      : isReel
+        ? "reel"
+        : !isProduct && !isEvent && !isGroupPost
+          ? "post"
+          : null;
+  const canViewInsights = Boolean(isOwner && insightsContentType && itemId);
   const canEdit = isOwner && !isSong && !isStory;
 
   // Close menu when clicking outside
@@ -260,6 +282,22 @@ export const PostMenu: React.FC<PostMenuProps> = ({
               align === "left" ? "left-0" : "right-0"
             } mt-1.5 w-48 bg-[#0F172A] border border-[#1E293B] rounded-xl shadow-2xl z-50 overflow-hidden py-1 animate-in fade-in zoom-in-95 duration-150`}
           >
+            {/* View Insights (Owner Only: posts, videos, reels, music, stories) */}
+            {canViewInsights && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setOpen(false);
+                  setIsInsightsModalOpen(true);
+                }}
+                className="flex items-center gap-3 w-full px-4 py-2.5 text-left hover:bg-[#1E293B] text-[#F8FAFC] transition-colors group"
+              >
+                <BarChart3 className="w-4 h-4 text-[#38BDF8] group-hover:scale-110 transition-transform" />
+                <span className="text-sm font-medium">View Insights</span>
+              </button>
+            )}
+
             {/* Edit (Post Owner Only, not allowed for Songs/Stories) */}
             {canEdit && (
               <button
@@ -345,6 +383,22 @@ export const PostMenu: React.FC<PostMenuProps> = ({
           onSaveSuccess={handleEditSaved}
         />
       )}
+
+      {/* Owner-Only Engagement & Audience Insights Modal */}
+      {isInsightsModalOpen &&
+        insightsContentType &&
+        currentUserId &&
+        createPortal(
+          <ContentInsightsModal
+            isOpen={isInsightsModalOpen}
+            onClose={() => setIsInsightsModalOpen(false)}
+            contentType={insightsContentType}
+            contentId={itemId}
+            currentUserId={currentUserId}
+            title={item.title || item.song_name || item.caption || item.content || undefined}
+          />,
+          document.body
+        )}
 
       {/* Full-Page Delete Screen */}
       {showDeleteConfirm &&

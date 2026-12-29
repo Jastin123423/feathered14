@@ -5,6 +5,13 @@ import {
   isNonMediaMetaItem,
   sanitizeLinkPreview,
 } from "../../utils/_linkPreviewDb";
+import {
+  computeAndPersistContentAnalytics,
+  normalizeEventType,
+  purgeContentAnalytics,
+  recordEngagementEvent,
+  resolveContentMeta,
+} from "../../utils/_contentAnalytics";
 
 type Env = { DB: D1Database };
 
@@ -403,65 +410,37 @@ export const onRequestGet: PagesFunction<Env> = async ({
 
     /* -------------------- Analytics branch -------------------- */
     if (wantsAnalytics) {
-      const owner = await env.DB
-        .prepare(
-          `SELECT user_id FROM posts
-           WHERE id = ? AND COALESCE(is_deleted,0) = 0
-           LIMIT 1`
-        )
-        .bind(postId)
-        .first<{ user_id: number }>();
+      if (!viewerId) {
+        return json({ success: false, error: "Login required" }, 401);
+      }
 
-      if (!owner) return json({ success: false, error: "Post not found" }, 404);
-      if (toNum(owner.user_id) !== viewerId) {
+      const meta = await resolveContentMeta(env, "post", postId);
+      if (!meta) return json({ success: false, error: "Post not found" }, 404);
+      if (meta.ownerId !== viewerId) {
         return json({ success: false, error: "Not allowed" }, 403);
       }
 
-      const cached = await env.DB
-        .prepare(`SELECT * FROM post_analytics WHERE post_id = ? LIMIT 1`)
-        .bind(postId)
-        .first<any>();
-
-      const live = await env.DB
-        .prepare(`SELECT COALESCE(views,0) AS v FROM posts WHERE id = ? LIMIT 1`)
-        .bind(postId)
-        .first<{ v: number }>();
-
-      const liveViews = toNum(live?.v, 0);
-      const isStale = !cached || toNum(cached.total_views, 0) !== liveViews;
-
-      // Recompute on demand if the rollup is out of date.
-      const fresh = isStale ? await persistAnalytics(env, postId) : null;
-
-      const data =
-        fresh || {
-          total_views: toNum(cached?.total_views, 0),
-          top_country: cached?.top_country ?? null,
-          top_country_pct: toNum(cached?.top_country_pct, 0),
-          male_pct: toNum(cached?.male_pct, 0),
-          female_pct: toNum(cached?.female_pct, 0),
-          other_pct: toNum(cached?.other_pct, 0),
-          unknown_pct: toNum(cached?.unknown_pct, 0),
-          countries: safeJsonArray(cached?.country_json),
-          genders: safeJsonArray(cached?.gender_json),
-        };
+      const data = await computeAndPersistContentAnalytics(env, "post", postId, meta);
 
       // Include author's own declared country/gender for UI context.
       const author = await env.DB
         .prepare(`SELECT gender, nationality FROM users WHERE id = ? LIMIT 1`)
-        .bind(toNum(owner.user_id, 0))
-        .first<{ gender: string | null; nationality: string | null }>();
+        .bind(meta.ownerId)
+        .first<{ gender: string | null; nationality: string | null }>()
+        .catch(() => null);
 
       return json({
         success: true,
         post_id: postId,
-        analytics: {
-          ...data,
-          author: {
-            gender: (author?.gender || "").toLowerCase() || null,
-            country: (author?.nationality || "").toUpperCase() || null,
-          },
-        },
+        analytics: data
+          ? {
+              ...data,
+              author: {
+                gender: (author?.gender || "").toLowerCase() || null,
+                country: (author?.nationality || "").toUpperCase() || null,
+              },
+            }
+          : null,
       });
     }
 
@@ -571,24 +550,36 @@ export const onRequestPost: PagesFunction<Env> = async ({
     const body: any = await request.json().catch(() => ({}));
     const viewerId =
       toNum(request.headers.get("x-user-id"), 0) || toNum(body?.user_id, 0);
+    const eventType = normalizeEventType(body?.event_type ?? "view") || "view";
 
-    const exists = await env.DB
-      .prepare(
-        `SELECT user_id FROM posts
-         WHERE id = ? AND COALESCE(is_deleted,0) = 0
-         LIMIT 1`
-      )
-      .bind(postId)
-      .first<{ user_id: number }>();
+    const meta = await resolveContentMeta(env, "post", postId);
+    if (!meta) return json({ success: false, error: "Post not found" }, 404);
 
-    if (!exists) return json({ success: false, error: "Post not found" }, 404);
-
-    // Don't count the author's own view.
-    if (viewerId !== toNum(exists.user_id, 0)) {
-      await recordView(env, request, postId, viewerId, { waitUntil });
+    // Don't count the author's own view or engagement event.
+    if (viewerId !== meta.ownerId) {
+      if (eventType === "view") {
+        await recordView(env, request, postId, viewerId, { waitUntil });
+      } else {
+        await recordEngagementEvent(
+          env,
+          request,
+          {
+            contentType: "post",
+            contentId: postId,
+            viewerId,
+            eventType,
+            watchSeconds: body?.watch_seconds,
+            durationSeconds: body?.duration_seconds,
+            completed: Boolean(body?.completed),
+            ownerId: meta.ownerId,
+            contentKind: meta.contentKind,
+          },
+          { waitUntil }
+        );
+      }
     }
 
-    return json({ success: true, recorded: true, post_id: postId });
+    return json({ success: true, recorded: true, post_id: postId, event_type: eventType });
   } catch (err: any) {
     return json({ success: false, error: err?.message || "Failed to record view" }, 500);
   }
@@ -639,6 +630,8 @@ export const onRequestDelete: PagesFunction<Env> = async ({ request, env, params
       env.DB.prepare(`DELETE FROM post_views     WHERE post_id = ?`).bind(postId),
       env.DB.prepare(`DELETE FROM post_analytics WHERE post_id = ?`).bind(postId),
     ]);
+
+    await purgeContentAnalytics(env, "post", postId);
 
     return json({
       success: true,

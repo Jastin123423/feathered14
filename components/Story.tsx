@@ -20,6 +20,8 @@ import {
 import { CommentActionModal, useCommentLongPress } from './CommentActionModal';
 import { SeamlessImage } from './SeamlessImage';
 import { isSafeImageUrl, MediaLoadTier } from '../utils/imageCache';
+import { trackMediaWatch } from '../utils/engagementTracker';
+import { ContentInsightsModal } from './ContentInsightsModal';
 
 // -------------------- NATIVE APP HELPERS --------------------
 const isUneraNativeApp = (): boolean => {
@@ -1354,6 +1356,29 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
   const isAuthor = currentUser && currentUser.id === user.id;
+  const [showStoryInsights, setShowStoryInsights] = useState(false);
+  const storyViewStartRef = useRef<number>(Date.now());
+
+  useEffect(() => {
+    storyViewStartRef.current = Date.now();
+    const viewedStoryId = story.id;
+    const isOwn = Boolean(currentUser && currentUser.id === user.id);
+    const totalSec = Math.max(1, Number((story as any).duration || 7));
+    return () => {
+      if (isOwn || !viewedStoryId) return;
+      const elapsedSec = (Date.now() - storyViewStartRef.current) / 1000;
+      if (elapsedSec >= 2) {
+        trackMediaWatch(
+          'story',
+          viewedStoryId,
+          currentUser?.id,
+          elapsedSec,
+          totalSec,
+          elapsedSec >= totalSec * 0.85
+        );
+      }
+    };
+  }, [story.id, currentUser?.id, user.id]);
 
   const frozenUserStoriesRef = useRef<StoryType[]>([]);
   const didAdvanceRef = useRef(false);
@@ -2248,6 +2273,20 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
                     {uniqueViewers > 0 ? uniqueViewers : cachedViewsCountRef.current || 0}
                   </span>
                 </button>
+
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setIsPaused(true);
+                    setShowStoryInsights(true);
+                  }}
+                  className="flex items-center gap-1.5 bg-white/15 hover:bg-white/25 transition-all px-3 py-2 rounded-full shadow-lg border border-white/15"
+                  aria-label="Story insights"
+                  title="View Story Insights"
+                >
+                  <i className="fas fa-chart-bar text-[#38BDF8] text-xs"></i>
+                  <span className="text-white font-bold text-xs hidden sm:inline">Insights</span>
+                </button>
                 
                 <button
                   onClick={(e) => {
@@ -2318,7 +2357,11 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
                     v.muted = forceMuteVideo ? true : muted;
                     v.play().catch(() => {});
                   }}
-                  onEnded={() => {
+                  onEnded={(e) => {
+                    if (!isAuthor) {
+                      const v = e.currentTarget;
+                      trackMediaWatch('story', story.id, currentUser?.id, v.duration || v.currentTime, v.duration, true);
+                    }
                     safeNavigate('next');
                   }}
                   onClick={(e) => {
@@ -2649,6 +2692,21 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
               </div>
             </div>
           </div>
+        )}
+
+        {/* Owner-Only Story Insights Modal */}
+        {showStoryInsights && isAuthor && currentUser?.id && (
+          <ContentInsightsModal
+            isOpen={showStoryInsights}
+            onClose={() => {
+              setShowStoryInsights(false);
+              setIsPaused(false);
+            }}
+            contentType="story"
+            contentId={story.id}
+            currentUserId={currentUser.id}
+            title={(story as any).text_content || 'Story'}
+          />
         )}
 
         {/* Reactions Sheet for Story */}

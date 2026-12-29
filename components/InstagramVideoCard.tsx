@@ -17,6 +17,7 @@ import { VerifiedBadge } from './VerifiedBadge';
 import { CommentActionModal } from './CommentActionModal';
 import { PostMenu } from './Post/PostMenu';
 import { resolveAdaptiveVideoUrls, getNetworkCondition } from '../utils/adaptivePlayback';
+import { trackContentView, trackMediaWatch } from '../utils/engagementTracker';
 import type { ReactionType } from '../types';
 
 const safeParseJsonArray = <T = any>(val: any): T[] => {
@@ -1382,11 +1383,28 @@ export const InstagramVideoCard: React.FC<InstagramVideoCardProps> = ({
             muted={isMuted}
             preload="auto"
             onTimeUpdate={handleTimeUpdate}
-            onPlaying={handlePlaying}
+            onPlaying={() => {
+              handlePlaying();
+              if (Number(currentUser?.id || 0) !== Number(authorId || 0)) {
+                trackContentView('post', activePostId, currentUser?.id);
+              }
+            }}
+            onPause={(e) => {
+              if (Number(currentUser?.id || 0) !== Number(authorId || 0)) {
+                const v = e.currentTarget;
+                trackMediaWatch('post', activePostId, currentUser?.id, v.currentTime, v.duration, false);
+              }
+            }}
             onWaiting={handleBufferingOrStall}
             onStalled={handleBufferingOrStall}
             onError={handleBufferingOrStall}
-            onEnded={() => setIsPlaying(false)}
+            onEnded={(e) => {
+              setIsPlaying(false);
+              if (Number(currentUser?.id || 0) !== Number(authorId || 0)) {
+                const v = e.currentTarget;
+                trackMediaWatch('post', activePostId, currentUser?.id, v.duration || v.currentTime, v.duration, true);
+              }
+            }}
             className="w-full h-full object-cover object-center z-[1]"
           />
         )}

@@ -36,6 +36,11 @@ import { VerifiedBadge } from './VerifiedBadge';
 import { LinkPreviewCard, LinkPreviewSkeleton } from './LinkPreviewCard';
 import { extractFirstUrl, fetchLinkPreview } from '../utils/linkPreview';
 import {
+  trackContentView,
+  trackImageOpen,
+  trackMediaWatch,
+} from '../utils/engagementTracker';
+import {
   getCachedComments,
   setCachedComments,
   addCachedComment,
@@ -7541,8 +7546,51 @@ export const Post = memo(
       
       
 
+    const postCardRef = useRef<HTMLDivElement | null>(null);
+
+    useEffect(() => {
+      if (isMarketplace || isGroupPost || isSongPost || !postId) return;
+      if (Number(currentUser?.id || 0) === Number(safeUserId(a) || 0)) return;
+      const el = postCardRef.current;
+      if (!el || typeof IntersectionObserver === 'undefined') return;
+
+      let dwellTimer: ReturnType<typeof setTimeout> | null = null;
+      const observer = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[0];
+          if (entry && entry.isIntersecting && entry.intersectionRatio >= 0.45) {
+            if (!dwellTimer) {
+              dwellTimer = setTimeout(() => {
+                trackContentView('post', postId, currentUser?.id);
+                observer.disconnect();
+              }, 900);
+            }
+          } else if (dwellTimer) {
+            clearTimeout(dwellTimer);
+            dwellTimer = null;
+          }
+        },
+        { threshold: [0.45] }
+      );
+
+      observer.observe(el);
+      return () => {
+        if (dwellTimer) clearTimeout(dwellTimer);
+        observer.disconnect();
+      };
+    }, [postId, isMarketplace, isGroupPost, isSongPost, currentUser?.id, a]);
+
     const openGallery = (urls: string[], index: number, directUrl?: string) => {
       const targetList = urls && urls.length > 0 ? urls : directUrl ? [directUrl] : [];
+      if (
+        !isMarketplace &&
+        !isGroupPost &&
+        !isSongPost &&
+        postId &&
+        Number(currentUser?.id || 0) !== Number(safeUserId(a) || 0)
+      ) {
+        trackImageOpen(postId, currentUser?.id);
+      }
       setGalleryUrls(targetList);
       setGalleryIndex(index >= 0 && index < targetList.length ? index : 0);
       setGalleryOpen(true);
@@ -7627,7 +7675,7 @@ export const Post = memo(
     }
 
     return (
-      <div className={exitAnimClass}>
+      <div ref={postCardRef} className={exitAnimClass}>
         <article className="w-full relative bg-[#0F172A] border-b-[8px] border-[#050B18]">
           {/* HEADER SECTION - Group Post vs Regular Post */}
             {isGroupPost ? (
@@ -8768,6 +8816,16 @@ export const Post = memo(
                       playsInline
                       muted
                       controls
+                      onPause={(e) => {
+                        if (Number(currentUser?.id || 0) === Number(safeUserId(a) || 0)) return;
+                        const v = e.currentTarget;
+                        trackMediaWatch('post', postId, currentUser?.id, v.currentTime, v.duration, false);
+                      }}
+                      onEnded={(e) => {
+                        if (Number(currentUser?.id || 0) === Number(safeUserId(a) || 0)) return;
+                        const v = e.currentTarget;
+                        trackMediaWatch('post', postId, currentUser?.id, v.duration || v.currentTime, v.duration, true);
+                      }}
                     />
                     <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
                       <div className="w-14 h-14 rounded-full bg-black/60 flex items-center justify-center">
