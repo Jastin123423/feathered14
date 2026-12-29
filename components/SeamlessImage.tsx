@@ -1,156 +1,175 @@
 // components/SeamlessImage.tsx
-import React, { useState, useEffect, useRef, memo } from 'react';
-import { imagePreloader } from '../utils/imagePreloader';
-import { ImageVersions } from '../types/media';
+// Flicker-free 3-tier distance image component:
+// - Tier 'none': 0 KB downloaded (lightweight dark placeholder)
+// - Tier 'thumb': downloads compact thumbnail only (after 45ms settle debounce in observer mode)
+// - Tier 'feed': swaps crisp feed image smoothly over thumbnail with zero white flash
+// - Single-pass dedup: never downloads twice when thumbUrl === feedUrl
 
-interface SeamlessImageProps {
-  urls: ImageVersions;
-  alt: string;
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  dedupeImageVariants,
+  imageCache,
+  MediaLoadTier,
+  observeForFeed,
+  observeForGridFeed,
+  observeForGridThumbnail,
+  observeForThumbnail,
+} from '../utils/imageCache';
+
+export interface SeamlessImageProps {
+  thumbUrl?: string | null;
+  feedUrl?: string | null;
+  alt?: string;
   className?: string;
-  aspectRatio?: number;
-  priority?: 'high' | 'low' | 'auto';
-  onLoad?: () => void;
+  imgClassName?: string;
+  /** Optional explicit distance tier (e.g. for Stories Rail or index-controlled grids) */
+  tier?: MediaLoadTier;
+  /** Observer distance profile when `tier` is not explicitly provided */
+  mode?: 'feed' | 'grid';
+  /** Force immediate load (e.g. first 2 visible items) */
+  priority?: boolean;
+  onClick?: (e: React.MouseEvent) => void;
+  fallback?: React.ReactNode;
 }
 
-export const SeamlessImage = memo(({
-  urls,
-  alt,
-  className = '',
-  aspectRatio,
-  priority = 'auto',
-  onLoad
-}: SeamlessImageProps) => {
-  const [currentSrc, setCurrentSrc] = useState(urls.placeholder);
-  const [loaded, setLoaded] = useState(false);
-  const imgRef = useRef<HTMLImageElement>(null);
-  const lowLoadedRef = useRef(false);
-  const highLoadedRef = useRef(false);
-  
-  // Load low quality immediately after mount
-  useEffect(() => {
-    if (!urls.low) return;
-    
-    const lowImg = new Image();
-    lowImg.src = urls.low;
-    lowImg.fetchPriority = 'low';
-    
-    lowImg.decode()
-      .then(() => {
-        if (!lowLoadedRef.current && imgRef.current) {
-          lowLoadedRef.current = true;
-          requestAnimationFrame(() => {
-            if (imgRef.current) {
-              imgRef.current.src = urls.low;
-              setCurrentSrc(urls.low);
-            }
-          });
-        }
-      })
-      .catch(() => {});
-      
-    return () => { lowImg.src = ''; };
-  }, [urls.low]);
-  
-  // Track for high quality when in viewport
-  useEffect(() => {
-    if (!imgRef.current || !urls.high) return;
-    
-    imagePreloader.trackImage(imgRef.current, urls.high);
-    
-    return () => {
-      if (imgRef.current) {
-        imagePreloader.untrackImage(imgRef.current);
-      }
-    };
-  }, [urls.high]);
-  
-  // High priority preloading
-  useEffect(() => {
-    if (priority === 'high') {
-      const highImg = new Image();
-      highImg.src = urls.high;
-      highImg.fetchPriority = 'high';
-      highImg.decode()
-        .then(() => {
-          if (!highLoadedRef.current && imgRef.current) {
-            highLoadedRef.current = true;
-            if (isElementInViewport(imgRef.current)) {
-              requestAnimationFrame(() => {
-                if (imgRef.current) {
-                  imgRef.current.src = urls.high;
-                  setCurrentSrc(urls.high);
-                }
-              });
-            }
-          }
-        })
-        .catch(() => {});
-    }
-  }, [priority, urls.high]);
-  
-  const handleLoad = () => {
-    setLoaded(true);
-    onLoad?.();
-  };
-  
-  const getBlurAmount = () => {
-    if (currentSrc === urls.placeholder) return 'blur(20px)';
-    if (currentSrc === urls.low) return 'blur(5px)';
-    return 'blur(0)';
-  };
-  
-  return (
-    <div 
-      className={`seamless-image-container ${className}`}
-      style={{
-        aspectRatio: aspectRatio ? `${aspectRatio}` : undefined,
-        backgroundColor: '#1a1a1a',
-        overflow: 'hidden',
-        position: 'relative',
-        width: '100%',
-        height: '100%',
-        minHeight: aspectRatio ? 'auto' : '200px'
-      }}
-    >
-      <img
-        ref={imgRef}
-        src={currentSrc}
-        alt={alt}
-        onLoad={handleLoad}
-        style={{
-          width: '100%',
-          height: '100%',
-          objectFit: 'cover',
-          filter: getBlurAmount(),
-          transition: 'filter 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
-          transform: 'translateZ(0)',
-          willChange: 'filter, transform',
-          backfaceVisibility: 'hidden'
-        }}
-        loading="lazy"
-      />
-      
-      <div 
-        style={{
-          position: 'absolute',
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0,
-          background: 'rgba(0,0,0,0.02)',
-          pointerEvents: 'none',
-          transition: 'opacity 0.3s ease',
-          opacity: loaded ? 0 : 1
-        }}
-      />
-    </div>
-  );
-});
+export const SeamlessImage: React.FC<SeamlessImageProps> = React.memo(
+  ({
+    thumbUrl,
+    feedUrl,
+    alt = '',
+    className = '',
+    imgClassName = 'w-full h-full object-cover',
+    tier: explicitTier,
+    mode = 'feed',
+    priority = false,
+    onClick,
+    fallback,
+  }) => {
+    const containerRef = useRef<HTMLDivElement | null>(null);
 
-const isElementInViewport = (el: HTMLElement) => {
-  const rect = el.getBoundingClientRect();
-  return (
-    rect.top < window.innerHeight + 100 &&
-    rect.bottom > -100
-  );
-};
+    const { thumb, feed, isSinglePass } = useMemo(
+      () => dedupeImageVariants(thumbUrl, feedUrl),
+      [thumbUrl, feedUrl]
+    );
+
+    const feedAlreadyCached = Boolean(feed && imageCache.isCached(feed));
+    const thumbAlreadyCached = Boolean(thumb && imageCache.isCached(thumb));
+
+    const [observedTier, setObservedTier] = useState<MediaLoadTier>(() => {
+      if (explicitTier) return explicitTier;
+      if (priority || feedAlreadyCached) return 'feed';
+      if (thumbAlreadyCached) return 'thumb';
+      return 'none';
+    });
+
+    const effectiveTier: MediaLoadTier = explicitTier ?? observedTier;
+
+    const [thumbLoaded, setThumbLoaded] = useState<boolean>(thumbAlreadyCached);
+    const [feedLoaded, setFeedLoaded] = useState<boolean>(feedAlreadyCached);
+    const [feedError, setFeedError] = useState<boolean>(false);
+
+    useEffect(() => {
+      setFeedError(false);
+      setFeedLoaded(Boolean(feed && imageCache.isCached(feed)));
+      setThumbLoaded(Boolean(thumb && imageCache.isCached(thumb)));
+    }, [thumb, feed]);
+
+    useEffect(() => {
+      if (explicitTier) return;
+      if (priority || feedAlreadyCached) {
+        setObservedTier('feed');
+        return;
+      }
+      const el = containerRef.current;
+      if (!el) return;
+
+      const obsThumb = mode === 'grid' ? observeForGridThumbnail : observeForThumbnail;
+      const obsFeed = mode === 'grid' ? observeForGridFeed : observeForFeed;
+
+      const cleanups: Array<() => void> = [];
+
+      if (thumb && !isSinglePass) {
+        cleanups.push(
+          obsThumb(el, () => {
+            setObservedTier((prev) => (prev === 'none' ? 'thumb' : prev));
+          })
+        );
+      }
+
+      cleanups.push(
+        obsFeed(el, () => {
+          setObservedTier('feed');
+        })
+      );
+
+      return () => {
+        cleanups.forEach((fn) => fn());
+      };
+    }, [explicitTier, priority, feedAlreadyCached, mode, thumb, isSinglePass]);
+
+    const shouldLoadThumb =
+      Boolean(thumb) &&
+      !isSinglePass &&
+      (effectiveTier === 'thumb' || effectiveTier === 'feed');
+
+    const shouldLoadFeed =
+      Boolean(feed) && !feedError && effectiveTier === 'feed';
+
+    // When single-pass (no distinct thumb), allow THUMB_ONLY tier to stay 0 KB or load feed only at FEED
+    const showPlaceholder = !feedLoaded && !thumbLoaded;
+
+    return (
+      <div
+        ref={containerRef}
+        onClick={onClick}
+        className={`relative overflow-hidden bg-[#0B1220] ${className}`}
+      >
+        {showPlaceholder &&
+          (fallback || (
+            <div className="absolute inset-0 bg-[#0F172A] animate-pulse pointer-events-none" />
+          ))}
+
+        {/* Layer 1: Compact thumbnail stays underneath until feed is decoded (zero white flash) */}
+        {shouldLoadThumb && thumb && (
+          <img
+            src={thumb}
+            alt={alt}
+            decoding="async"
+            loading="lazy"
+            onLoad={() => {
+              imageCache.markCached(thumb);
+              setThumbLoaded(true);
+            }}
+            className={`absolute inset-0 ${imgClassName} transition-opacity duration-200 ${
+              thumbLoaded ? 'opacity-100' : 'opacity-0'
+            }`}
+          />
+        )}
+
+        {/* Layer 2: Crisp feed variant fades smoothly over thumbnail */}
+        {shouldLoadFeed && feed && (
+          <img
+            src={feed}
+            alt={alt}
+            decoding="async"
+            loading={priority ? 'eager' : 'lazy'}
+            fetchPriority={priority ? 'high' : 'auto'}
+            onLoad={() => {
+              imageCache.markCached(feed);
+              setFeedLoaded(true);
+            }}
+            onError={() => {
+              setFeedError(true);
+            }}
+            className={`relative z-[1] ${imgClassName} transition-opacity duration-200 ${
+              feedLoaded ? 'opacity-100' : 'opacity-0'
+            }`}
+          />
+        )}
+      </div>
+    );
+  }
+);
+
+SeamlessImage.displayName = 'SeamlessImage';
+export default SeamlessImage;

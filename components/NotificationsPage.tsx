@@ -157,6 +157,10 @@ const getNotificationBadge = (n: Notification) => {
     return { kind: "emoji" as const, value: reactionEmoji, bg: "#1E293B" };
   }
 
+  if (type.includes("mention") || type.includes("tag")) {
+    return { kind: "icon" as const, value: "fas fa-at", bg: "#1877F2" };
+  }
+
   if (type.includes("discuss") || type.includes("comment") || type.includes("reply")) {
     return { kind: "icon" as const, value: "fas fa-comment", bg: "#10B981" };
   }
@@ -276,7 +280,7 @@ const buildNotificationMessageParts = (n: Notification, groups?: Group[]) => {
 
   if (type.includes("tag") || type.includes("mention")) {
     return {
-      middle: `${othersText} mentioned you in a comment.`.trim(),
+      middle: `${othersText} Mentioned you, See what is all about`.trim(),
       cta: "",
     };
   }

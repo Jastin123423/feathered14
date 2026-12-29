@@ -2,6 +2,7 @@
 import type { PagesFunction } from "@cloudflare/workers-types";
 import { cors, ok, bad, server } from "./_cors";
 import { withNewContentId } from "../utils/ids";
+import { notifyMentionedUsers } from "../utils/_mentions";
 
 type Env = { DB: D1Database };
 
@@ -234,7 +235,7 @@ async function ensureGroupPostSchema(db: D1Database) {
 /** ============================================================
  * CREATE: POST /api/group-posts
  * ============================================================ */
-export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
+export const onRequestPost: PagesFunction<Env> = async ({ request, env, waitUntil }) => {
   try {
     if (!env?.DB) return server("DB binding missing (DB)");
     await ensureGroupPostSchema(env.DB);
@@ -395,6 +396,19 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
         .run();
     });
 
+    if (user_id && post_id && (content || Array.isArray(body.mentioned_user_ids) || Array.isArray(body.mentions))) {
+      await notifyMentionedUsers({
+        env,
+        actorId: user_id,
+        text: content,
+        entityType: "group_post",
+        entityId: post_id,
+        parentId: group_id,
+        explicitMentionIds: body.mentioned_user_ids ?? body.mentions,
+        waitUntil,
+      });
+    }
+
     return ok({
       success: true,
       post_id,
@@ -435,14 +449,23 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
     await ensureGroupPostSchema(env.DB);
 
     const url = new URL(request.url);
+    const post_id = toInt(url.searchParams.get("post_id"), 0);
     const group_id = toInt(url.searchParams.get("group_id"), 0);
     const viewerId = toInt(url.searchParams.get("viewerId"), 0);
     const limit = url.searchParams.has("limit") ? Math.min(Math.max(toInt(url.searchParams.get("limit"), 15), 1), 100) : 15;
     const offset = Math.max(toInt(url.searchParams.get("offset"), 0), 0);
 
-    const where = group_id ? `WHERE gp.group_id = ?` : ``;
+    const conditions: string[] = [];
     const binds: any[] = [];
-    if (group_id) binds.push(group_id);
+    if (post_id) {
+      conditions.push(`gp.id = ?`);
+      binds.push(post_id);
+    }
+    if (group_id) {
+      conditions.push(`gp.group_id = ?`);
+      binds.push(group_id);
+    }
+    const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : ``;
     binds.push(limit, offset);
 
     const myReactionSelect = viewerId

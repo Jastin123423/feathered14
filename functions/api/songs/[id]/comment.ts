@@ -1,11 +1,17 @@
 import type { PagesFunction } from "@cloudflare/workers-types";
 import { createNotification } from "../../../utils/createNotification";
+import {
+  normalizeStoredImageUrl,
+  parseCommentCreateInput,
+  toCommentIntOrNull,
+} from "../../../utils/_commentImage";
+import { notifyMentionedUsers } from "../../../utils/_mentions";
 
-type Env = { DB: D1Database };
+type Env = { DB: D1Database; R2?: R2Bucket };
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "POST,OPTIONS",
+  "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, x-user-id",
 };
 
@@ -27,30 +33,32 @@ const toNum = (v: any, fallback = 0) => {
   return Number.isFinite(n) ? n : fallback;
 };
 
-const toText = (v: any, fallback = "") =>
-  typeof v === "string" ? v.trim() : fallback;
-
-export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }) => {
+export const onRequestPost: PagesFunction<Env> = async ({ request, env, params, waitUntil }) => {
   try {
     if (!env.DB) {
       return json({ success: false, error: "DB binding missing (DB)" }, 500);
     }
 
     const songId = toNum((params as any)?.id, 0);
-    const body = await request.json().catch(() => ({} as any));
-
-    const headerUserId = toNum(request.headers.get("x-user-id"), 0);
-    const bodyUserId = toNum(body.user_id, 0);
-    const userId = headerUserId || bodyUserId || 0;
-
-    const text = toText(body.text);
-    const image_url = toText(body.image_url) || null;
-    const parentCommentId =
-      body.parent_comment_id == null ? null : toNum(body.parent_comment_id, 0);
-
     if (!songId) {
       return json({ success: false, error: "Invalid song id" }, 400);
     }
+
+    const parsed = await parseCommentCreateInput(request, env);
+    if (!parsed.ok) {
+      return json(
+        { success: false, error: parsed.error || "Invalid comment payload" },
+        parsed.status || 400
+      );
+    }
+
+    const headerUserId = toNum(request.headers.get("x-user-id"), 0);
+    const bodyUserId = toNum(parsed.user_id_raw, 0);
+    const userId = headerUserId || bodyUserId || 0;
+
+    const text = parsed.text;
+    const image_url = parsed.image_url;
+    const parentCommentId = toCommentIntOrNull(parsed.parent_comment_id_raw);
 
     if (!userId) {
       return json({ success: false, error: "user_id is required" }, 400);
@@ -124,7 +132,7 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }
 
     const commentId = toNum(ins.meta?.last_row_id, 0);
 
-    const comment = await env.DB.prepare(
+    const comment: any = await env.DB.prepare(
       `
       SELECT
         sc.id,
@@ -151,35 +159,58 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }
 
     // ✅ FIX: read uploader_id
     const songOwnerId = toNum((song as any)?.uploader_id, 0);
+    const replyPreview = text || (image_url ? "Replied with a photo" : "replied to your comment");
+    const commentPreview = text || (image_url ? "Commented with a photo" : "commented on your song");
+    const notifCtx = { waitUntil } as any;
 
     if (parentCommentId && parentComment) {
       const parentOwnerId = toNum((parentComment as any)?.user_id, 0);
 
       if (parentOwnerId && parentOwnerId !== userId) {
-        await createNotification(
-          env,
-          parentOwnerId,
-          userId,
-          "reply",
-          "comment",
-          parentCommentId,
-          `song_comment:${parentCommentId}:reply`,
-          "replied to your comment"
-        );
+        try {
+          await createNotification(
+            env,
+            parentOwnerId,
+            userId,
+            "reply",
+            "comment",
+            parentCommentId,
+            `song_comment:${parentCommentId}:reply`,
+            replyPreview,
+            notifCtx
+          );
+        } catch (_) {}
       }
     } else {
       if (songOwnerId && songOwnerId !== userId) {
-        await createNotification(
-          env,
-          songOwnerId,
-          userId,
-          "discuss",
-          "song",
-          songId,
-          `song:${songId}:discuss`,
-          "commented on your song"
-        );
+        try {
+          await createNotification(
+            env,
+            songOwnerId,
+            userId,
+            "discuss",
+            "song",
+            songId,
+            `song:${songId}:discuss`,
+            commentPreview,
+            notifCtx
+          );
+        } catch (_) {}
       }
+    }
+
+    if (text || Array.isArray(parsed.rawFields?.mentioned_user_ids) || Array.isArray(parsed.rawFields?.mentions)) {
+      await notifyMentionedUsers({
+        env,
+        actorId: userId,
+        text,
+        entityType: "song",
+        entityId: songId,
+        parentId: commentId,
+        commentId,
+        explicitMentionIds: parsed.rawFields?.mentioned_user_ids ?? parsed.rawFields?.mentions,
+        waitUntil,
+      });
     }
 
     const commentsCountRow = await env.DB.prepare(
@@ -189,10 +220,14 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }
     ).bind(songId).first();
     const commentsCount = toNum((commentsCountRow as any)?.count, 0);
 
+    const normalizedComment = comment
+      ? { ...comment, image_url: normalizeStoredImageUrl(comment.image_url) }
+      : null;
+
     return json(
       {
         success: true,
-        comment: comment ?? null,
+        comment: normalizedComment,
         comments_count: commentsCount,
         comment_count: commentsCount,
       },

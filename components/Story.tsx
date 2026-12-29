@@ -18,6 +18,8 @@ import {
   removeCachedComment,
 } from '../utils/dataCache';
 import { CommentActionModal, useCommentLongPress } from './CommentActionModal';
+import { SeamlessImage } from './SeamlessImage';
+import { isSafeImageUrl, MediaLoadTier } from '../utils/imageCache';
 
 // -------------------- NATIVE APP HELPERS --------------------
 const isUneraNativeApp = (): boolean => {
@@ -2737,14 +2739,57 @@ export const StoryReel: React.FC<StoryReelProps> = ({
     return m;
   }, [sortedStories]);
 
-  const getDisplayThumbnail = (story: StoryType): string => {
+  const getStoryMediaVariants = (story: StoryType): { thumb: string; feed: string } => {
     const meta = story.media_meta?.[0];
-    if (meta?.thumb) return meta.thumb;
-    if (meta?.feed) return meta.feed;
-    if (meta?.full) return meta.full;
-    if (story.media_url) return story.media_url;
-    return '';
+    const thumbCandidate = meta?.thumb || (story as any).thumbnail_url || (story as any).thumb_url || '';
+    const feedCandidate = meta?.feed || meta?.full || story.media_url || '';
+    const safeThumb = isSafeImageUrl(thumbCandidate) ? thumbCandidate : '';
+    const safeFeed = isSafeImageUrl(feedCandidate) ? feedCandidate : safeThumb;
+    return { thumb: safeThumb, feed: safeFeed };
   };
+
+  // Horizontal 6-by-6 windowed prefetch for Stories Rail:
+  // Visible + adjacent = FEED, next 6 stories ahead = THUMB, beyond = 0 KB (NONE).
+  const railRef = useRef<HTMLDivElement | null>(null);
+  const [visibleRange, setVisibleRange] = useState<{ start: number; end: number }>({
+    start: 0,
+    end: 4,
+  });
+
+  useEffect(() => {
+    const el = railRef.current;
+    if (!el) return;
+    let rafId = 0;
+
+    const updateRange = () => {
+      const cardStride = window.innerWidth >= 640 ? 150 : 120;
+      const scrollLeft = el.scrollLeft;
+      const viewportW = el.clientWidth || window.innerWidth || 400;
+      // Card 0 is "Create Story", so subtract 1 card stride
+      const firstIdx = Math.max(0, Math.floor((scrollLeft - cardStride) / cardStride));
+      const visibleCount = Math.max(3, Math.ceil(viewportW / cardStride) + 1);
+      const lastIdx = firstIdx + visibleCount;
+      setVisibleRange((prev) =>
+        prev.start === firstIdx && prev.end === lastIdx
+          ? prev
+          : { start: firstIdx, end: lastIdx }
+      );
+    };
+
+    const onScroll = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(updateRange);
+    };
+
+    updateRange();
+    el.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onScroll, { passive: true });
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      el.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', onScroll);
+    };
+  }, [uniqueUserStories.length]);
 
   const renderCountDots = (count: number) => {
     const maxDots = 5;
@@ -2762,7 +2807,10 @@ export const StoryReel: React.FC<StoryReelProps> = ({
   };
 
   return (
-    <div className="w-full bg-[#0F172A] border-b-[8px] border-[#050B18] py-3.5 px-3 overflow-x-auto flex gap-2.5 scrollbar-hide">
+    <div
+      ref={railRef}
+      className="w-full bg-[#0F172A] border-b-[8px] border-[#050B18] py-3.5 px-3 overflow-x-auto flex gap-2.5 scrollbar-hide"
+    >
       <div
         className="min-w-[110px] sm:min-w-[135px] h-[200px] sm:h-[240px] bg-[#0F172A] rounded-2xl shadow-sm overflow-hidden cursor-pointer relative group flex-shrink-0 border border-[#1E293B]"
         onClick={() => (currentUser ? onCreateStory?.() : onRequestLogin())}
@@ -2799,7 +2847,7 @@ export const StoryReel: React.FC<StoryReelProps> = ({
         </div>
       </div>
 
-      {uniqueUserStories.map((story) => {
+      {uniqueUserStories.map((story, storyIndex) => {
         const bestName = pickBestName(
           story.user?.name,
           (story as any).author_name,
@@ -2832,8 +2880,16 @@ export const StoryReel: React.FC<StoryReelProps> = ({
 
         const count = userStoryCounts.get(Number(story.user_id)) || 1;
         const isText = story.type === 'text';
-        const thumbnailUrl = getDisplayThumbnail(story);
-        const isVid = story.type === 'video' || (!isText && isVideoUrl(thumbnailUrl));
+        const { thumb: storyThumb, feed: storyFeed } = getStoryMediaVariants(story);
+        const isVid = story.type === 'video' || (!isText && isVideoUrl(story.media_url || ''));
+
+        // Distance tier: visible + adjacent (start-1 .. end+1) = FEED; next 6 ahead = THUMB; beyond = NONE (0 KB)
+        const storyTier: MediaLoadTier =
+          storyIndex >= visibleRange.start - 1 && storyIndex <= visibleRange.end + 1
+            ? 'feed'
+            : storyIndex > visibleRange.end + 1 && storyIndex <= visibleRange.end + 7
+            ? 'thumb'
+            : 'none';
 
         return (
           <div
@@ -2858,25 +2914,34 @@ export const StoryReel: React.FC<StoryReelProps> = ({
                   {(story as any).text_content}
                 </span>
               </div>
-            ) : thumbnailUrl && !isBlob(thumbnailUrl) ? (
+            ) : (storyFeed || storyThumb) && !isBlob(storyFeed || storyThumb) ? (
               isVid ? (
                 <div className="absolute w-full h-full">
-                  {thumbnailUrl ? (
-                    <img src={thumbnailUrl} alt="Video story" className="absolute w-full h-full object-cover group-hover:scale-110 transition-transform duration-700" />
-                  ) : (
-                    <div className="absolute w-full h-full bg-[#050B18] flex items-center justify-center">
-                      <i className="fas fa-play text-white text-3xl"></i>
-                    </div>
-                  )}
-                  <div className="absolute bottom-0 right-0 m-3 bg-black/40 border border-white/10 rounded-full px-2 py-1 text-white text-[10px] font-black flex items-center gap-1">
+                  <SeamlessImage
+                    thumbUrl={storyThumb}
+                    feedUrl={storyFeed}
+                    alt="Video story"
+                    tier={storyTier}
+                    className="absolute inset-0 w-full h-full"
+                    imgClassName="w-full h-full object-cover group-hover:scale-110 transition-transform duration-700"
+                    fallback={
+                      <div className="absolute inset-0 bg-[#050B18] flex items-center justify-center">
+                        <i className="fas fa-play text-white/40 text-2xl"></i>
+                      </div>
+                    }
+                  />
+                  <div className="absolute bottom-0 right-0 m-3 z-10 bg-black/40 border border-white/10 rounded-full px-2 py-1 text-white text-[10px] font-black flex items-center gap-1">
                     <i className="fas fa-play text-[9px]"></i> Video
                   </div>
                 </div>
               ) : (
-                <img
-                  src={thumbnailUrl}
+                <SeamlessImage
+                  thumbUrl={storyThumb}
+                  feedUrl={storyFeed}
                   alt="Story"
-                  className="absolute w-full h-full object-cover group-hover:scale-110 transition-transform duration-700"
+                  tier={storyTier}
+                  className="absolute inset-0 w-full h-full"
+                  imgClassName="w-full h-full object-cover group-hover:scale-110 transition-transform duration-700"
                 />
               )
             ) : (
@@ -2885,17 +2950,25 @@ export const StoryReel: React.FC<StoryReelProps> = ({
               </div>
             )}
 
-            <div className="absolute inset-0 bg-black/20 group-hover:bg-black/10 transition-colors"></div>
+            <div className="absolute inset-0 bg-black/20 group-hover:bg-black/10 transition-colors pointer-events-none"></div>
 
             <button
-              className="absolute top-3 left-3 w-9 h-9 rounded-full border-4 border-[#1877F2] overflow-hidden z-10 shadow-md"
+              className="absolute top-3 left-3 w-9 h-9 rounded-full border-4 border-[#1877F2] overflow-hidden z-10 shadow-md bg-[#0F172A]"
               onClick={(e) => {
                 e.stopPropagation();
                 onProfileClick(story.user_id);
               }}
               aria-label={`Go to ${author.name}'s profile`}
             >
-              <img src={author.profile_image_url} alt="" className="w-full h-full object-cover" />
+              {storyTier !== 'none' && (
+                <img
+                  src={author.profile_image_url}
+                  alt=""
+                  loading="lazy"
+                  decoding="async"
+                  className="w-full h-full object-cover"
+                />
+              )}
             </button>
 
             {currentUser && !isMe && author.id > 0 && onFollow && (

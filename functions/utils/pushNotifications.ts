@@ -92,13 +92,17 @@ export async function sendPushForNotification(
 
     let actorName = "Someone";
     try {
-      const actor = await env.DB.prepare(`SELECT username FROM users WHERE id = ? LIMIT 1`).bind(n.actor_id).first<{ username: string | null }>();
-      if (actor?.username) actorName = actor.username;
+      const actor = await env.DB.prepare(`SELECT name, username FROM users WHERE id = ? LIMIT 1`).bind(n.actor_id).first<{ name: string | null; username: string | null }>();
+      const displayName = (actor?.name || "").trim() || (actor?.username || "").trim();
+      if (displayName) actorName = displayName;
     } catch (e) { console.log("🚨 [PUSH] Actor lookup failed:", e); }
 
     let title = "Feathered Social";
     let body = n.message || "You have new activity";
-    if (n.type === "discuss" || n.type === "comment") {
+    if (n.type === "mention") {
+      title = "New Mention";
+      body = `${actorName} Mentioned you, See what is all about`;
+    } else if (n.type === "discuss" || n.type === "comment") {
       title = "New Discussion";
       body = n.message ? `${actorName}: ${n.message}` : `${actorName} joined Discussion on your post`;
     } else if (n.type === "reply") {
@@ -121,7 +125,14 @@ export async function sendPushForNotification(
           message: {
             token,
             notification: { title, body },
-            data: stringifyData({ type: n.type, groupKey, entityId: n.entity_id || "", entityType: n.entity_type || "", actorId: String(n.actor_id) }),
+            data: stringifyData({
+              type: n.type,
+              groupKey,
+              entityId: n.entity_id || "",
+              entityType: n.entity_type || "",
+              parentId: n.parent_id || "",
+              actorId: String(n.actor_id),
+            }),
             android: {
               priority: "HIGH",
               notification: { channel_id: "feathered_social", sound: "default", tag: groupKey },

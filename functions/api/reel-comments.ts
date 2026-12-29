@@ -1,5 +1,6 @@
 import type { PagesFunction } from '@cloudflare/workers-types';
 import { createNotification } from "../utils/createNotification";
+import { notifyMentionedUsers } from "../utils/_mentions";
 
 type Env = { DB: D1Database };
 
@@ -42,7 +43,7 @@ export const onRequestOptions: PagesFunction = async () =>
  *   image_url?
  * }
  */
-export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
+export const onRequestPost: PagesFunction<Env> = async ({ request, env, waitUntil }) => {
   try {
     const body = await request.json().catch(() => ({}));
     const reel_id = toNum(body.reel_id, 0);
@@ -120,6 +121,8 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
 
     const reelOwnerId = toNum((reel as any)?.user_id, 0);
 
+    const notifCtx = { waitUntil } as any;
+
     if (parent_comment_id && parentComment) {
       const parentOwnerId = toNum((parentComment as any)?.user_id, 0);
 
@@ -131,7 +134,8 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
         'comment',
         parent_comment_id,
         `reel_comment:${parent_comment_id}:reply`,
-        'replied in Discuss'
+        'replied in Discuss',
+        notifCtx
       );
     } else {
       await createNotification(
@@ -142,8 +146,23 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
         'reel',
         reel_id,
         `reel:${reel_id}:discuss`,
-        'discussed your reel'
+        'discussed your reel',
+        notifCtx
       );
+    }
+
+    if (text || Array.isArray(body.mentioned_user_ids) || Array.isArray(body.mentions)) {
+      await notifyMentionedUsers({
+        env,
+        actorId: user_id,
+        text,
+        entityType: 'reel',
+        entityId: reel_id,
+        parentId: comment_id,
+        commentId: comment_id,
+        explicitMentionIds: body.mentioned_user_ids ?? body.mentions,
+        waitUntil,
+      });
     }
 
     return json({

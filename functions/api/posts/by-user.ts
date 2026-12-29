@@ -1,13 +1,15 @@
 // functions/api/posts/by-user.ts
 import type { PagesFunction } from "@cloudflare/workers-types";
+import { jsonWithETag, withCacheCorsHeaders } from "../../utils/_httpCache";
+import { extractLinkPreviewFromRow, isNonMediaMetaItem } from "../../utils/_linkPreviewDb";
 
 type Env = { DB: D1Database };
 
-const cors = {
+const cors = withCacheCorsHeaders({
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET,OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, x-user-id",
-};
+});
 
 const json = (data: any, status = 200) =>
   new Response(JSON.stringify(data), {
@@ -178,6 +180,7 @@ const parseMediaMeta = (raw: any, maxItems = 20) => {
   }
 
   return arr
+    .filter((m: any) => !isNonMediaMetaItem(m))
     .slice(0, maxItems)
     .map((m: any) => {
       const thumb = cleanUrl(m?.thumb || m?.thumbnail_url || m?.thumbnail);
@@ -1598,6 +1601,8 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
         (normMedia.media_url && normMedia.media_url !== "null" && normMedia.media_url !== "undefined")
       );
 
+      const resolvedLinkPreview = extractLinkPreviewFromRow(item);
+
       return {
         ...item,
         ...normMedia,
@@ -1606,6 +1611,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
         colours: resolvedColours,
         background: resolvedColours,
         background_style: resolvedColours,
+        link_preview: resolvedLinkPreview,
         description: item?.description ?? item?.content ?? "",
         is_verified: isVerified,
         verified: isVerified,
@@ -1710,6 +1716,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
               it.shared_post = {
                 ...sp,
                 ...normalizeMedia(sp),
+                link_preview: extractLinkPreviewFromRow(sp),
                 description: sp.description || sp.content || "",
               };
             }
@@ -1925,7 +1932,8 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
 
     const nextCursor = oldest?.created_at ?? null;
 
-    return json(
+    return jsonWithETag(
+      request,
       {
         success: true,
         userId,
@@ -1938,6 +1946,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
         data: normalized,
         results: normalized,
       },
+      cors,
       200
     );
   } catch (e: any) {

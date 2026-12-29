@@ -207,11 +207,11 @@ export const getNetworkCondition = (): NetworkCondition => {
   // Strict data saving rules:
   // - If user has Save-Data enabled, NEVER upgrade to 1080p
   // - If network is 2G, slow-2g or 3G, NEVER upgrade to 1080p
-  // - If downlink is less than 3.5 Mbps, keep 720p
+  // - If downlink is less than 3 Mbps, keep 720p
   const canUpgrade =
     !isSaveData &&
     effectiveType === '4g' &&
-    downlink >= 3.5;
+    downlink >= 3;
 
   return {
     isSaveData,

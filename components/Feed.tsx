@@ -33,6 +33,8 @@ import { generateVideoThumbnail } from '../utils/videoThumbnail';
 import { compressVideoDual, CompressedVideoResult } from '../utils/videoCompressor';
 import { resolveApiUrl } from '../utils/api';
 import { VerifiedBadge } from './VerifiedBadge';
+import { LinkPreviewCard, LinkPreviewSkeleton } from './LinkPreviewCard';
+import { extractFirstUrl, fetchLinkPreview } from '../utils/linkPreview';
 import {
   getCachedComments,
   setCachedComments,
@@ -44,7 +46,7 @@ import { CommentActionModal, useCommentLongPress } from './CommentActionModal';
 import { InstagramVideoCard } from './InstagramVideoCard';
 import { InstagramVideoShareCard } from './InstagramVideoShareCard';
 import { SavePostButton } from './SavePostButton';
-import { imageCache, observeForThumbnail, observeForFeed } from '../utils/imageCache';
+import { imageCache, observeForThumbnail, observeForFeed, dedupeImageVariants } from '../utils/imageCache';
 import { ShareScreen } from './ShareScreen';
 export { ShareScreen };
 //====================TYPE DEFINITION =============
@@ -1068,98 +1070,13 @@ const pickStableReactorName = (
   return String(name || '').trim();
 };
 
-const getLinkPreview = async (text: string): Promise<LinkPreview | null> => {
-  const urlRegex = /(https?:\/\/[^\s]+)/g;
-  const match = text.match(urlRegex);
-  if (!match?.[0]) return null;
-  const url = match[0];
-  let domain = '';
-  try {
-    domain = new URL(url).hostname.replace('www.', '');
-  } catch {
-    return null;
-  }
-
-  // Handle YouTube links with real video thumbnail and oEmbed title
-  if (domain.includes('youtube.com') || domain.includes('youtu.be')) {
-    let videoId = '';
-    try {
-      const parsedUrl = new URL(url);
-      if (domain.includes('youtu.be')) {
-        videoId = parsedUrl.pathname.slice(1).split('/')[0];
-      } else if (parsedUrl.searchParams.has('v')) {
-        videoId = parsedUrl.searchParams.get('v') || '';
-      } else if (parsedUrl.pathname.includes('/shorts/')) {
-        videoId = parsedUrl.pathname.split('/shorts/')[1]?.split('/')[0] || '';
-      }
-    } catch {}
-
-    if (videoId) {
-      let ytTitle = 'YouTube Video';
-      let ytAuthor = 'YouTube';
-      try {
-        const oembed = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`);
-        if (oembed.ok) {
-          const ytData: any = await oembed.json();
-          ytTitle = ytData.title || ytTitle;
-          ytAuthor = ytData.author_name || ytAuthor;
-        }
-      } catch {}
-
-      return {
-        url,
-        title: ytTitle,
-        description: `Watch on YouTube • by ${ytAuthor}`,
-        image: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-        domain: 'youtube.com',
-      };
-    }
-  }
-
-  // Fetch real OpenGraph metadata from backend API
-  try {
-    const response = await fetch(
-      `/api/link-preview?url=${encodeURIComponent(url)}`
-    );
-    const data = await response.json();
-    if (data.success && data.data) {
-      return {
-        url,
-        title: data.data.title || domain,
-        description:
-          data.data.description ||
-          `Visit ${domain} for more information.`,
-        image: data.data.image || null,
-        domain: domain,
-      };
-    }
-  } catch (error) {
-    console.debug('Link preview fetch error:', error);
-  }
-
-  // If GitHub, use real dynamic OG preview
-  if (domain.includes('github.com')) {
-    try {
-      const parts = new URL(url).pathname.split('/').filter(Boolean);
-      if (parts.length >= 2) {
-        return {
-          url,
-          title: `${parts[0]}/${parts[1]}`,
-          description: 'GitHub open source project repository',
-          image: `https://opengraph.githubassets.com/1/${parts[0]}/${parts[1]}`,
-          domain: 'github.com',
-        };
-      }
-    } catch {}
-  }
-
-  return {
-    url,
-    title: domain,
-    description: `Visit ${domain} for more information.`,
-    image: null,
-    domain,
-  };
+const getLinkPreview = async (
+  text: string,
+  signal?: AbortSignal
+): Promise<LinkPreview | null> => {
+  const url = extractFirstUrl(text);
+  if (!url) return null;
+  return fetchLinkPreview(url, signal);
 };
 
 const BACKGROUNDS = [
@@ -4008,6 +3925,11 @@ const getPostMediaList = (p: any) => {
         }
 
         if (parsedItem && typeof parsedItem === 'object') {
+          const itemTypeLower = String(parsedItem.type || '').toLowerCase();
+          if (itemTypeLower === 'link_preview' || itemTypeLower === 'background') {
+            return;
+          }
+
           const thumbUrl = String(parsedItem.thumb || parsedItem.thumbnail_url || parsedItem.thumbnail || '').trim();
           const feedUrl = String(parsedItem.feed || parsedItem.feed_url || '').trim();
           const fullUrl = String(parsedItem.full || parsedItem.full_url || '').trim();
@@ -4313,14 +4235,18 @@ const ProgressiveTileImage = memo(
     item: { url: string; thumb?: string; feed?: string; full?: string; width?: number; height?: number };
     className: string;
   }) => {
-    const thumbSrc = item.thumb || '';
-    const feedSrc = item.feed || item.full || item.url || '';
-    const fullSrc = item.full || item.feed || item.url || '';
-    const fallbackSrc = item.url || '';
+    const rawThumb = item.thumb || '';
+    const rawFeed = item.feed || item.full || item.url || '';
+    const fallbackSrc = item.url || item.full || '';
 
-    // Check if feed image or thumbnail is already in local/memory cache
-    const feedCached = imageCache.isCached(feedSrc) || imageCache.isCached(fullSrc) || imageCache.isCached(fallbackSrc);
-    const thumbCached = imageCache.isCached(thumbSrc);
+    // Single-pass deduplication + strict video-URL guard (never downloads video into <img> or duplicates thumb===feed)
+    const { thumb: thumbSrc, feed: feedSrc, isSinglePass } = useMemo(
+      () => dedupeImageVariants(rawThumb, rawFeed),
+      [rawThumb, rawFeed]
+    );
+
+    const feedCached = Boolean(feedSrc && imageCache.isCached(feedSrc));
+    const thumbCached = Boolean(thumbSrc && imageCache.isCached(thumbSrc));
 
     const [stage, setStage] = useState<'idle' | 'thumb' | 'feed'>(() => {
       if (feedCached) return 'feed';
@@ -4328,86 +4254,50 @@ const ProgressiveTileImage = memo(
       return 'idle';
     });
 
-    const [activeSrc, setActiveSrc] = useState<string>(() => {
-      if (feedCached) return feedSrc || fullSrc || fallbackSrc;
-      if (thumbCached) return thumbSrc;
-      return '';
-    });
-
-    const [isLoaded, setIsLoaded] = useState<boolean>(() => feedCached);
+    const [thumbLoaded, setThumbLoaded] = useState<boolean>(() => thumbCached);
+    const [feedLoaded, setFeedLoaded] = useState<boolean>(() => feedCached);
+    const [feedFailed, setFeedFailed] = useState<boolean>(false);
     const containerRef = useRef<HTMLDivElement | null>(null);
 
     useEffect(() => {
-      // If already feed loaded and active, nothing to do
-      if (stage === 'feed' && isLoaded && activeSrc) return;
-
-      if (imageCache.isCached(feedSrc) || imageCache.isCached(fullSrc)) {
-        const resolved = feedSrc || fullSrc || fallbackSrc;
+      if (feedSrc && imageCache.isCached(feedSrc)) {
         setStage('feed');
-        setActiveSrc(resolved);
-        setIsLoaded(true);
+        setFeedLoaded(true);
         return;
       }
 
       const el = containerRef.current;
       if (!el) return;
 
-      // STAGE 2 OBSERVER (~1 post ahead / on screen -> Download feed image)
+      // STAGE 2 OBSERVER (0..2 posts from viewport -> crisp FEED image)
       const unobserveFeed = observeForFeed(el, () => {
         setStage('feed');
-        const targetFeed = feedSrc || fullSrc || fallbackSrc;
-        if (targetFeed) {
-          const img = new Image();
-          img.src = targetFeed;
-          img.onload = () => {
-            imageCache.markCached(targetFeed);
-            setActiveSrc(targetFeed);
-            setIsLoaded(true);
-          };
-          img.onerror = () => {
-            setActiveSrc(targetFeed);
-            setIsLoaded(true);
-          };
-        }
       });
 
-      // If already in thumb or feed stage, we only wait for feed observer
-      if (stage !== 'idle') {
-        return () => {
-          unobserveFeed();
-        };
-      }
-
-      // STAGE 1 OBSERVER (~3 posts ahead -> Download thumbnail)
-      const unobserveThumb = observeForThumbnail(el, () => {
-        setStage((prev) => (prev === 'idle' ? 'thumb' : prev));
-        const targetThumb = thumbSrc || feedSrc || fallbackSrc;
-        if (targetThumb) {
-          const img = new Image();
-          img.src = targetThumb;
-          img.onload = () => {
-            imageCache.markCached(targetThumb);
-            setActiveSrc((current) => current || targetThumb);
-          };
-          img.onerror = () => {
-            setActiveSrc((current) => current || targetThumb);
-          };
-        }
-      });
+      // STAGE 1 OBSERVER (3..4 posts from viewport -> THUMB_ONLY after 45ms settle debounce)
+      const unobserveThumb =
+        !isSinglePass && thumbSrc && stage === 'idle'
+          ? observeForThumbnail(el, () => {
+              setStage((prev) => (prev === 'idle' ? 'thumb' : prev));
+            })
+          : () => {};
 
       return () => {
         unobserveThumb();
         unobserveFeed();
       };
-    }, [feedSrc, fullSrc, thumbSrc, fallbackSrc, stage, activeSrc, isLoaded]);
+    }, [feedSrc, thumbSrc, isSinglePass, stage]);
+
+    const showThumb = Boolean(thumbSrc) && !isSinglePass && (stage === 'thumb' || stage === 'feed');
+    const showFeed = Boolean(feedSrc) && !feedFailed && stage === 'feed';
 
     return (
       <div
         ref={containerRef}
         className="w-full h-full relative overflow-hidden bg-[#162032]"
       >
-        {/* Subtle placeholder icon while 0kb idle */}
-        {(!activeSrc || !isLoaded) && (
+        {/* Lightweight 0 KB placeholder while idle or decoding */}
+        {!feedLoaded && !thumbLoaded && (
           <div className="absolute inset-0 bg-[#162032] flex items-center justify-center pointer-events-none">
             <div className="w-8 h-8 rounded-full bg-[#1E293B]/50 flex items-center justify-center">
               <i className="fas fa-image text-[#334155] text-xs" />
@@ -4415,31 +4305,44 @@ const ProgressiveTileImage = memo(
           </div>
         )}
 
-        {/* The Image element: 0kb download when idle, thumbnail at 3 posts, feed at 1 post */}
-        {activeSrc && (
+        {/* Layer 1: Thumbnail stays mounted underneath until feed is decoded (zero white flash) */}
+        {showThumb && thumbSrc && (
           <img
-            src={activeSrc}
+            src={thumbSrc}
             alt=""
             loading="lazy"
             decoding="async"
-            className={`${className} transition-opacity duration-300 ease-out ${
-              isLoaded ? 'opacity-100' : 'opacity-75'
+            className={`absolute inset-0 ${className} transition-opacity duration-200 ${
+              thumbLoaded ? 'opacity-100' : 'opacity-0'
             }`}
             onLoad={() => {
-              imageCache.markCached(activeSrc);
-              setIsLoaded(true);
+              imageCache.markCached(thumbSrc);
+              setThumbLoaded(true);
+            }}
+          />
+        )}
+
+        {/* Layer 2: Crisp feed image fades smoothly over thumbnail */}
+        {showFeed && feedSrc && (
+          <img
+            src={feedSrc}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            className={`relative z-[1] ${className} transition-opacity duration-200 ease-out ${
+              feedLoaded ? 'opacity-100' : 'opacity-0'
+            }`}
+            onLoad={() => {
+              imageCache.markCached(feedSrc);
+              setFeedLoaded(true);
             }}
             onError={(e) => {
               const target = e.currentTarget as HTMLImageElement;
-              if (stage === 'thumb' && feedSrc && target.src !== feedSrc) {
-                target.src = feedSrc;
-                return;
-              }
               if (fallbackSrc && target.src !== fallbackSrc) {
                 target.src = fallbackSrc;
                 return;
               }
-              target.style.opacity = '0';
+              setFeedFailed(true);
             }}
           />
         )}
@@ -4466,14 +4369,9 @@ const MediaGrid = memo(
   }) => {
     const total = Array.isArray(media) ? media.length : 0;
 
-    const visible =
-      total <= 4
-        ? media
-        : total === 5
-        ? media.slice(0, 5)
-        : media.slice(0, 6);
-
-    const extra = total <= 5 ? 0 : total === 6 ? 0 : total - 6;
+    // Cap visible multi-photo tiles at max 5 so hidden +N photos download strictly 0 KB
+    const visible = total <= 4 ? media : media.slice(0, 5);
+    const extra = total > 5 ? total - 5 : 0;
 
     const orientations = classifyOrientations(visible);
 
@@ -4581,8 +4479,8 @@ const MediaGrid = memo(
       );
     }
 
-    // 5 images layout
-    if (total === 5) {
+    // 5+ images layout (capped at 5 visible tiles; hidden +N stay 0 KB)
+    if (total >= 5) {
       return (
         <div className="w-full bg-black">
           <div className="grid grid-cols-2 gap-[2px] mb-[2px]">
@@ -8066,17 +7964,19 @@ export const Post = memo(
             {(() => {
               if (!p.content || isMarketplace || isJobPost) return null;
               
-              // If post has a link preview, check if content is solely or contains the link
+              // If post has a link preview, hide the naked URL when the post is solely the link (Facebook-style),
+              // while preserving the user's caption text when they wrote commentary alongside it.
               let textToDisplay = String(p.content);
-              if (p.link_preview && p.link_preview.url) {
+              if (p.link_preview && p.link_preview.url && !mediaInfo.mediaUrl && !isSharedPost) {
+                const trimmedContent = textToDisplay.trim();
                 const trimmedUrl = p.link_preview.url.trim();
-                if (textToDisplay.trim() === trimmedUrl) {
-                  // Hide raw naked URL when preview card is displayed, exactly like Facebook
+                const firstDetected = extractFirstUrl(trimmedContent);
+                if (
+                  trimmedContent === trimmedUrl ||
+                  (firstDetected && trimmedContent === firstDetected)
+                ) {
                   return null;
                 }
-                // Strip raw URL if user wrote a caption along with it
-                textToDisplay = textToDisplay.replace(trimmedUrl, '').trim();
-                if (!textToDisplay) return null;
               }
 
               // ✅ FULL-BLEED COLORED TEXT POST: Render text directly on the chosen color with zero container barrier
@@ -8478,6 +8378,18 @@ export const Post = memo(
                         </button>
                       </div>
                     )}
+                    {/* Link preview on shared original post */}
+                    {originalPost.link_preview &&
+                      !originalPost.media_url &&
+                      !(Array.isArray(originalPost.media_urls) && originalPost.media_urls.length > 0) && (
+                        <div className="pt-1">
+                          <LinkPreviewCard
+                            preview={originalPost.link_preview}
+                            variant="feed"
+                            className="!mx-3 !mb-3"
+                          />
+                        </div>
+                      )}
                   </div>
                 )) : p.shared_post_id ? (
                   <div className="border border-[#334155] bg-[#0A101F] rounded-2xl overflow-hidden p-4 flex items-center justify-between">
@@ -8640,36 +8552,7 @@ export const Post = memo(
             )}
 
             {p.link_preview && !mediaInfo.mediaUrl && !isMarketplace && !isSharedPost && (
-              <div
-                className="w-full mb-2.5 bg-[#0B1120] border-y border-[#1E293B]/70 overflow-hidden cursor-pointer hover:bg-[#141E33] transition-colors"
-                onClick={() =>
-                  window.open(p.link_preview.url, '_blank', 'noopener noreferrer')
-                }
-              >
-                {p.link_preview.image && (
-                  <div className="w-full h-48 bg-[#1E293B] overflow-hidden">
-                    <img
-                      src={p.link_preview.image}
-                      alt=""
-                      className="w-full h-full object-cover"
-                      onError={(e) => {
-                        (e.currentTarget as HTMLImageElement).style.display = 'none';
-                      }}
-                    />
-                  </div>
-                )}
-                <div className="p-4 bg-[#1E293B]">
-                  <div className="text-[#94A3B8] text-[13px] uppercase font-bold mb-1">
-                    {p.link_preview.domain}
-                  </div>
-                  <div className="text-[#F8FAFC] font-bold text-[19px] mb-1 line-clamp-2">
-                    {p.link_preview.title}
-                  </div>
-                  <div className="text-[#94A3B8] text-[16px] line-clamp-3">
-                    {p.link_preview.description}
-                  </div>
-                </div>
-              </div>
+              <LinkPreviewCard preview={p.link_preview} variant="feed" />
             )}
             
             {isMarketplace ? (
@@ -9433,6 +9316,7 @@ export const CreatePostModal = memo(
     const [visibility] = useState<'Public' | 'Friends'>('Public');
     const [activeBackground, setActiveBackground] = useState('');
     const [linkPreview, setLinkPreview] = useState<LinkPreview | null>(null);
+    const [dismissedPreviewUrl, setDismissedPreviewUrl] = useState<string | null>(null);
     const [isFetchingPreview, setIsFetchingPreview] = useState(false);
     const [taggedUsers, setTaggedUsers] = useState<number[]>([]);
     const [feeling, setFeeling] = useState('');
@@ -9442,6 +9326,8 @@ export const CreatePostModal = memo(
     const [locLoading, setLocLoading] = useState(false);
     const searchTimeout = useRef<any>(null);
     const previewTimeout = useRef<any>(null);
+    const previewAbortRef = useRef<AbortController | null>(null);
+    const lastFetchedUrlRef = useRef<string | null>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const videoInputRef = useRef<HTMLInputElement>(null);
 
@@ -9595,30 +9481,83 @@ export const CreatePostModal = memo(
         clearTimeout(previewTimeout.current);
       }
 
+      const cancelInFlight = () => {
+        if (previewAbortRef.current) {
+          previewAbortRef.current.abort();
+          previewAbortRef.current = null;
+        }
+      };
+
       if (files.length > 0 || activeBackground || mediaMeta.length > 0) {
+        cancelInFlight();
+        setIsFetchingPreview(false);
+        setLinkPreview(null);
+        lastFetchedUrlRef.current = null;
+        return;
+      }
+
+      const detectedUrl = extractFirstUrl(text);
+
+      if (!detectedUrl) {
+        cancelInFlight();
+        setIsFetchingPreview(false);
+        setLinkPreview(null);
+        lastFetchedUrlRef.current = null;
+        if (dismissedPreviewUrl) {
+          setDismissedPreviewUrl(null);
+        }
+        return;
+      }
+
+      // User explicitly dismissed this link's preview — keep the link in text without re-fetching
+      if (detectedUrl === dismissedPreviewUrl) {
+        cancelInFlight();
+        setIsFetchingPreview(false);
         setLinkPreview(null);
         return;
       }
 
+      // Same URL already fetched — let the user edit surrounding text without re-fetching or flashing
+      if (detectedUrl === lastFetchedUrlRef.current) {
+        return;
+      }
+
       previewTimeout.current = setTimeout(async () => {
+        cancelInFlight();
+        const controller = new AbortController();
+        previewAbortRef.current = controller;
         setIsFetchingPreview(true);
         try {
-          const preview = await getLinkPreview(text);
-          setLinkPreview(preview);
-        } catch (error) {
-          console.debug('Failed to fetch link preview');
-          setLinkPreview(null);
+          const preview = await fetchLinkPreview(detectedUrl, controller.signal);
+          if (!controller.signal.aborted) {
+            lastFetchedUrlRef.current = detectedUrl;
+            setLinkPreview(preview);
+          }
+        } catch {
+          if (!controller.signal.aborted) {
+            setLinkPreview(null);
+          }
         } finally {
-          setIsFetchingPreview(false);
+          if (!controller.signal.aborted) {
+            setIsFetchingPreview(false);
+          }
         }
-      }, 800);
+      }, 450);
 
       return () => {
         if (previewTimeout.current) {
           clearTimeout(previewTimeout.current);
         }
       };
-    }, [text, files, activeBackground, mediaMeta]);
+    }, [text, files, activeBackground, mediaMeta, dismissedPreviewUrl]);
+
+    useEffect(() => {
+      return () => {
+        if (previewAbortRef.current) {
+          previewAbortRef.current.abort();
+        }
+      };
+    }, []);
 
     useEffect(() => {
       return () => {
@@ -10098,40 +10037,26 @@ export const CreatePostModal = memo(
               />
             </div>
 
-            {isFetchingPreview && (
-              <div className="mb-4 p-4 bg-[#0B1120] border border-[#1E293B] rounded-lg flex items-center justify-center">
-                <i className="fas fa-spinner fa-spin text-[#1877F2] mr-2"></i>
-                <span className="text-[#94A3B8] text-[17px]">Loading link preview...</span>
-              </div>
+            {isFetchingPreview && files.length === 0 && !activeBackground && mediaMeta.length === 0 && (
+              <LinkPreviewSkeleton className="mb-4" />
             )}
 
-            {linkPreview && files.length === 0 && !activeBackground && mediaMeta.length === 0 && (
-              <div
-                className="mb-4 bg-[#0B1120] border border-[#1E293B] rounded-lg overflow-hidden cursor-pointer hover:bg-[#1E293B] transition-colors"
-                onClick={() =>
-                  window.open(linkPreview.url, '_blank', 'noopener noreferrer')
-                }
-              >
-                {linkPreview.image && (
-                  <img
-                    src={linkPreview.image}
-                    alt="Preview"
-                    className="w-full h-48 object-cover"
-                  />
-                )}
-                <div className="p-3 bg-[#1E293B]">
-                  <div className="text-[#94A3B8] text-[13px] uppercase font-bold mb-1">
-                    {linkPreview.domain}
-                  </div>
-                  <div className="text-[#F8FAFC] font-bold text-[19px] mb-1 line-clamp-1">
-                    {linkPreview.title}
-                  </div>
-                  <div className="text-[#94A3B8] text-[16px] line-clamp-2">
-                    {linkPreview.description}
-                  </div>
-                </div>
-              </div>
-            )}
+            {!isFetchingPreview &&
+              linkPreview &&
+              files.length === 0 &&
+              !activeBackground &&
+              mediaMeta.length === 0 && (
+                <LinkPreviewCard
+                  preview={linkPreview}
+                  variant="composer"
+                  onRemove={() => {
+                    const currentDetected = extractFirstUrl(text);
+                    setDismissedPreviewUrl(currentDetected || linkPreview.url);
+                    setLinkPreview(null);
+                    lastFetchedUrlRef.current = null;
+                  }}
+                />
+              )}
 
             {/* Native Upload Preview */}
             {mediaMeta.length > 0 && (
@@ -12200,6 +12125,12 @@ interface FeedProps {
   ) => Promise<{ liked: boolean; likes_count: number } | void>;
 
   onApplyToJob?: (postId: number, applicationData?: any) => void;
+
+  // =========================
+  // Zero-Jolt Smart Feed Buffer
+  // =========================
+  pendingFreshPostsCount?: number;
+  onApplyPendingFreshPosts?: () => void;
 }
   
     
@@ -12259,6 +12190,8 @@ export const Feed = memo(({
   hasMoreFeed = true,
   feedLoadingMore = false,
   onApplyToJob,
+  pendingFreshPostsCount = 0,
+  onApplyPendingFreshPosts,
 }: FeedProps) => {
   const feedMoreRef = useRef<HTMLDivElement | null>(null);
 
@@ -12367,7 +12300,23 @@ export const Feed = memo(({
   }, [triggerLoadMore]);
 
   return (
-    <div className="w-full flex flex-col">
+    <div className="w-full flex flex-col relative">
+      {pendingFreshPostsCount > 0 && onApplyPendingFreshPosts && (
+        <div className="sticky top-[calc(4rem+env(safe-area-inset-top,0px))] z-30 flex justify-center pointer-events-none my-1">
+          <button
+            type="button"
+            onClick={onApplyPendingFreshPosts}
+            className="pointer-events-auto inline-flex items-center gap-2 px-4 py-2 rounded-full bg-[#1877F2] hover:bg-[#166FE5] text-white text-xs font-bold shadow-[0_6px_24px_rgba(24,119,242,0.45)] border border-white/20 transition-transform active:scale-95"
+          >
+            <i className="fas fa-arrow-up text-[10px]" />
+            <span>
+              {pendingFreshPostsCount === 1
+                ? 'New post'
+                : `${pendingFreshPostsCount} new posts`}
+            </span>
+          </button>
+        </div>
+      )}
       {paginatedFeedItems.map((item, index) => {
         if (item.kind === "story") {
           return (

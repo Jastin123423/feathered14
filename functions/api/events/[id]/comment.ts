@@ -1,11 +1,17 @@
 import type { PagesFunction } from "@cloudflare/workers-types";
 import { createNotification } from "../../../utils/createNotification";
+import {
+  normalizeStoredImageUrl,
+  parseCommentCreateInput,
+  toCommentIntOrNull,
+} from "../../../utils/_commentImage";
+import { notifyMentionedUsers } from "../../../utils/_mentions";
 
-type Env = { DB: D1Database };
+type Env = { DB: D1Database; R2?: R2Bucket };
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "POST,OPTIONS",
+  "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, x-user-id",
 };
 
@@ -23,27 +29,30 @@ const toNum = (v: any, fallback = 0) => {
   return Number.isFinite(n) ? n : fallback;
 };
 
-const toText = (v: any, fallback = "") =>
-  typeof v === "string" ? v.trim() : fallback;
-
-export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }) => {
+export const onRequestPost: PagesFunction<Env> = async ({ request, env, params, waitUntil }) => {
   try {
     if (!env.DB) return json({ success: false, error: "DB binding missing" }, 500);
 
     const eventId = toNum((params as any)?.id, 0);
-    const body: any = await request.json().catch(() => ({}));
+    if (!eventId) return json({ success: false, error: "Invalid event id" }, 400);
+
+    const parsed = await parseCommentCreateInput(request, env);
+    if (!parsed.ok) {
+      return json(
+        { success: false, error: parsed.error || "Invalid comment payload" },
+        parsed.status || 400
+      );
+    }
 
     const headerUserId = toNum(request.headers.get("x-user-id"), 0);
-    const bodyUserId = toNum(body.user_id, 0);
+    const bodyUserId = toNum(parsed.user_id_raw, 0);
     const userId = headerUserId || bodyUserId;
 
-    const text = toText(body.text);
-    const image_url = toText(body.image_url) || null;
-    const parentCommentId =
-      body.parent_comment_id == null ? null : toNum(body.parent_comment_id, 0);
+    const text = parsed.text;
+    const image_url = parsed.image_url;
+    const parentCommentId = toCommentIntOrNull(parsed.parent_comment_id_raw);
 
-    if (!eventId) return json({ success: false, error: "Invalid event id" }, 400);
-    if (!userId)  return json({ success: false, error: "user_id is required" }, 400);
+    if (!userId) return json({ success: false, error: "user_id is required" }, 400);
     if (!text && !image_url) {
       return json({ success: false, error: "text or image_url is required" }, 400);
     }
@@ -96,12 +105,12 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }
         `INSERT INTO event_comments (event_id, user_id, parent_comment_id, text, image_url)
          VALUES (?, ?, ?, ?, ?)`
       )
-      .bind(eventId, userId, parentCommentId, text || "", image_url) // ✅ "" not null
+      .bind(eventId, userId, parentCommentId, text || "", image_url)
       .run();
 
     const commentId = toNum(ins.meta?.last_row_id, 0);
 
-    const comment = await env.DB
+    const comment: any = await env.DB
       .prepare(
         `SELECT
            ec.id, ec.event_id, ec.user_id, ec.parent_comment_id,
@@ -116,6 +125,9 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }
       .first();
 
     const eventOwnerId = toNum(event.creator_id, 0);
+    const replyPreview = text || (image_url ? "Replied with a photo" : "replied to your comment");
+    const commentPreview = text || (image_url ? "Commented with a photo" : "commented on your event");
+    const notifCtx = { waitUntil } as any;
 
     // 🔔 Notify (self-guarded)
     if (parentCommentId && parentComment) {
@@ -130,7 +142,8 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }
             "event_comment",
             parentCommentId,
             `event_comment:${parentCommentId}:reply`,
-            "replied to your comment"
+            replyPreview,
+            notifCtx
           );
         } catch (_) {}
       }
@@ -145,13 +158,32 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }
             "event",
             eventId,
             `event:${eventId}:discuss`,
-            "commented on your event"
+            commentPreview,
+            notifCtx
           );
         } catch (_) {}
       }
     }
 
-    return json({ success: true, comment: comment ?? null }, 201);
+    if (text || Array.isArray(parsed.rawFields?.mentioned_user_ids) || Array.isArray(parsed.rawFields?.mentions)) {
+      await notifyMentionedUsers({
+        env,
+        actorId: userId,
+        text,
+        entityType: "event",
+        entityId: eventId,
+        parentId: commentId,
+        commentId,
+        explicitMentionIds: parsed.rawFields?.mentioned_user_ids ?? parsed.rawFields?.mentions,
+        waitUntil,
+      });
+    }
+
+    const normalizedComment = comment
+      ? { ...comment, image_url: normalizeStoredImageUrl(comment.image_url) }
+      : null;
+
+    return json({ success: true, comment: normalizedComment }, 201);
   } catch (err: any) {
     return json(
       { success: false, error: err?.message || "Failed to add event comment" },

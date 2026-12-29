@@ -1,6 +1,7 @@
 // components/ChatsList.tsx
 import React, { useEffect, useMemo, useState, useCallback } from "react";
 import { User } from "../types";
+import { createForegroundPoller } from "../utils/foregroundPoller";
 
 const safeStr = (v: any) => (typeof v === "string" ? v : "");
 const safeNum = (v: any, fb = 0) => {
@@ -309,14 +310,14 @@ export const ChatsList: React.FC<ChatsListProps> = ({
     fetchConversations(true);
     fetchFollowing();
 
-    // Background silent revalidation every 7 seconds
-    const t = window.setInterval(() => {
-      if (document.visibilityState === "visible") {
-        fetchConversations(false);
-      }
-    }, 7000);
+    // Foreground-only conversations polling every 12 seconds (0 polling in background)
+    const stopPolling = createForegroundPoller(
+      () => fetchConversations(false),
+      () => 12_000,
+      { minGapMs: 5_000, runImmediately: false, runOnResume: true }
+    );
 
-    return () => window.clearInterval(t);
+    return () => stopPolling();
   }, [fetchConversations, fetchFollowing]);
 
   // Filter conversations by search query

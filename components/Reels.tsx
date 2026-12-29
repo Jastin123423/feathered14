@@ -4,6 +4,8 @@ import { ShareBottomSheet, topReactionEmojis, formatReactionText, reactionEmoji,
 import Filters, { UneraFilter, buildUneraFilterStyle, UneraFilterOverlay } from './filters';
 import { VerifiedBadge } from './VerifiedBadge';
 import { CommentActionModal, useCommentLongPress } from './CommentActionModal';
+import { getNetworkCondition } from '../utils/adaptivePlayback';
+import { postViewTracker } from '../utils/smartCaches';
 
 // ==================== SHARED BUTTON CLASSES ====================
 const reelGlassButton =
@@ -424,6 +426,11 @@ const getReelVideoSources = (reel: Reel): ReelVideoSources => ({
 const pickBestVideoUrl = (sources: ReelVideoSources, networkLevel: NetworkLevel): string => {
   if (networkLevel === 'low') {
     return sources.low || sources.medium || sources.hd || '';
+  }
+  const net = getNetworkCondition();
+  // AUTO 1080p on fast 4G (>= 3 Mbps, Save-Data off); otherwise 720p
+  if (net.canUpgradeTo1080p && sources.hd) {
+    return sources.hd;
   }
   return sources.medium || sources.low || sources.hd || '';
 };
@@ -3883,18 +3890,72 @@ useEffect(() => {
                         }
                         setVideoErrors((prev) => ({ ...prev, [reel.id]: false }));
                       }}
-                      onWaiting={() => {
+                      onWaiting={(e) => {
                         if (bufferingTimeoutsRef.current[reel.id]) {
                           clearTimeout(bufferingTimeoutsRef.current[reel.id]);
                         }
+                        // 3.5-second buffer-stall auto-downgrade (1080p -> 720p preserving currentTime)
+                        const videoEl = e.currentTarget;
+                        const fallback720 = videoSources.medium || videoSources.low;
+                        if (fallback720 && videoUrl !== fallback720) {
+                          bufferingTimeoutsRef.current[reel.id] = setTimeout(() => {
+                            const savedPos = videoEl?.currentTime || 0;
+                            setResolvedVideoUrls((prev) => ({ ...prev, [reel.id]: fallback720 }));
+                            requestAnimationFrame(() => {
+                              const el = videoRefs.current[reel.id];
+                              if (el && savedPos > 0) {
+                                const onMeta = () => {
+                                  try { el.currentTime = savedPos; } catch {}
+                                  el.play().catch(() => {});
+                                  el.removeEventListener('loadedmetadata', onMeta);
+                                };
+                                el.addEventListener('loadedmetadata', onMeta);
+                              }
+                            });
+                          }, 3500);
+                        }
                       }}
                       onStalled={() => {}}
-                      onCanPlay={() => {}}
-                      onCanPlayThrough={() => {}}
-                      onPlaying={() => {}}
+                      onCanPlay={() => {
+                        if (bufferingTimeoutsRef.current[reel.id]) {
+                          clearTimeout(bufferingTimeoutsRef.current[reel.id]);
+                          delete bufferingTimeoutsRef.current[reel.id];
+                        }
+                      }}
+                      onCanPlayThrough={() => {
+                        if (bufferingTimeoutsRef.current[reel.id]) {
+                          clearTimeout(bufferingTimeoutsRef.current[reel.id]);
+                          delete bufferingTimeoutsRef.current[reel.id];
+                        }
+                      }}
+                      onPlaying={() => {
+                        if (bufferingTimeoutsRef.current[reel.id]) {
+                          clearTimeout(bufferingTimeoutsRef.current[reel.id]);
+                          delete bufferingTimeoutsRef.current[reel.id];
+                        }
+                        // Session-deduplicated view tracking ONLY when reel is active & playing (skips self-views)
+                        if (activeReelId === reel.id) {
+                          postViewTracker.trackView({
+                            itemType: 'reel',
+                            id: reel.id,
+                            authorId: author?.id ?? (reel as any).user_id ?? (reel as any).userId,
+                            viewerId: currentUser?.id,
+                            onFire: () =>
+                              apiFetch(`/api/reels/${reel.id}/view`, {
+                                method: 'POST',
+                                body: JSON.stringify({ user_id: currentUser?.id || 0 }),
+                              }).catch(() => {}),
+                          });
+                        }
+                      }}
                       onSeeked={() => {}}
                       onError={() => {
-                        setVideoErrors((prev) => ({ ...prev, [reel.id]: true }));
+                        const fallback720 = videoSources.medium || videoSources.low;
+                        if (fallback720 && videoUrl !== fallback720) {
+                          setResolvedVideoUrls((prev) => ({ ...prev, [reel.id]: fallback720 }));
+                        } else {
+                          setVideoErrors((prev) => ({ ...prev, [reel.id]: true }));
+                        }
                       }}
                     />
 

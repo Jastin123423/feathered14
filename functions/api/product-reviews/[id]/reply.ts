@@ -2,6 +2,7 @@
 
 import type { PagesFunction } from "@cloudflare/workers-types";
 import { createNotification } from "../../../utils/createNotification";
+import { notifyMentionedUsers } from "../../../utils/_mentions";
 
 type Env = { DB: D1Database };
 
@@ -14,7 +15,7 @@ const cors = {
 export const onRequestOptions: PagesFunction = async () =>
   new Response(null, { status: 204, headers: cors });
 
-export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }) => {
+export const onRequestPost: PagesFunction<Env> = async ({ request, env, params, waitUntil }) => {
   const comment_id = Number((params as any)?.id);
   const body = await request.json();
   const user_id = Number(body.user_id);
@@ -57,13 +58,29 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }
   if (parentComment.user_id !== user_id) {
     await createNotification(
       env,
-      parentComment.user_id,     // recipient_id
-      user_id,                   // actor_id
-      "reply",                   // type
-      "product_comment",         // entity_type
-      comment_id,                // entity_id
-      `reply_comment_${comment_id}`  // group_key
+      Number(parentComment.user_id),     // recipient_id
+      user_id,                           // actor_id
+      "reply",                           // type
+      "product_comment",                 // entity_type
+      comment_id,                        // entity_id
+      `reply_comment_${comment_id}`,     // group_key
+      text,
+      { waitUntil } as any
     );
+  }
+
+  if (text || Array.isArray(body.mentioned_user_ids) || Array.isArray(body.mentions)) {
+    await notifyMentionedUsers({
+      env,
+      actorId: user_id,
+      text,
+      entityType: "product",
+      entityId: Number(parentComment.product_id),
+      parentId: Number((result as any)?.id || 0) || null,
+      commentId: Number((result as any)?.id || 0) || null,
+      explicitMentionIds: body.mentioned_user_ids ?? body.mentions,
+      waitUntil,
+    });
   }
 
   // Get full reply with user details

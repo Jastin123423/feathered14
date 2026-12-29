@@ -1,13 +1,14 @@
 // functions/api/products.ts
 import { withNewContentId } from "../utils/ids";
+import { jsonWithETag, withCacheCorsHeaders } from "../utils/_httpCache";
 
 type PagesFunction = any;
 
-const cors = {
+const cors = withCacheCorsHeaders({
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET,POST,PATCH,DELETE,OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, x-user-id",
-};
+});
 
 export const onRequestOptions: PagesFunction = async () =>
   new Response(null, { status: 204, headers: cors });
@@ -143,7 +144,7 @@ export const onRequestPost: PagesFunction = async ({ request, env }: any) => {
 /* =========================================================
    GET — list products (excludes deleted)
    ========================================================= */
-export const onRequestGet: PagesFunction = async ({ env }: any) => {
+export const onRequestGet: PagesFunction = async ({ request, env }: any) => {
   try {
     const { results } = await env.DB.prepare(`
       SELECT p.*, u.name AS seller_name, u.username AS seller_username,
@@ -155,7 +156,7 @@ export const onRequestGet: PagesFunction = async ({ env }: any) => {
     `).all();
 
     const normalized = safeArray(results).map((row: any) => buildReturnedProduct(row));
-    return Response.json(normalized, { headers: cors });
+    return jsonWithETag(request, normalized, cors, 200);
   } catch (e: any) {
     return Response.json(
       { success: false, error: e?.message || "Failed to fetch products" },

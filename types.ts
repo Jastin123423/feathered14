@@ -188,6 +188,7 @@ export interface CommentReply {
   user_id: number;
   comment_id: number;
   text: string;
+  image_url?: string | null;
   created_at: string;
   likes: number;
   has_liked?: boolean;
@@ -211,6 +212,7 @@ export interface Comment {
   story_id?: number;
 
   text: string;
+  image_url?: string | null;
   created_at: string;
 
   likes: number;
@@ -241,8 +243,11 @@ export interface LinkPreview {
   url: string;
   title: string;
   description: string;
-  image: string;
+  image?: string | null;
   domain: string;
+  site_name?: string;
+  favicon?: string | null;
+  is_fallback_icon?: boolean;
 }
 
 // =========================

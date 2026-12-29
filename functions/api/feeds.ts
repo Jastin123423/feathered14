@@ -1,12 +1,14 @@
 import type { PagesFunction } from "@cloudflare/workers-types";
+import { jsonWithETag, withCacheCorsHeaders } from "../utils/_httpCache";
+import { extractLinkPreviewFromRow, isNonMediaMetaItem } from "../utils/_linkPreviewDb";
 
 type Env = { DB: D1Database };
 
-const cors = {
+const cors = withCacheCorsHeaders({
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET,OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, x-user-id",
-};
+});
 
 const json = (data: any, status = 200) =>
   new Response(JSON.stringify(data), {
@@ -151,6 +153,7 @@ const parseMediaMeta = (raw: any, maxItems = 20) => {
     }
   }
   return arr
+    .filter((m: any) => !isNonMediaMetaItem(m))
     .slice(0, maxItems)
     .map((m: any) => {
       const thumb = cleanUrl(m?.thumbnail_url || m?.thumb || m?.thumbnail || m?.thumb_url);
@@ -2900,6 +2903,8 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
         (normMedia.media_url && normMedia.media_url !== "null" && normMedia.media_url !== "undefined")
       );
 
+      const resolvedLinkPreview = extractLinkPreviewFromRow(item);
+
       const normalized: any = {
         ...item,
         ...normMedia,
@@ -2910,6 +2915,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
         background_style: resolvedColours,
         background_color: rawBgColor,
         background_image_url: rawBgImage,
+        link_preview: resolvedLinkPreview,
         description: item?.description ?? item?.content ?? "",
         is_verified: isVerified,
         verified: isVerified,
@@ -3055,6 +3061,8 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
 
           const spResolvedColours = spRawColours || spRawBgColor || null;
 
+          const spLinkPreview = extractLinkPreviewFromRow(sp);
+
           const normalizedShared = {
             ...sp,
             ...normalizeMedia(sp),
@@ -3063,6 +3071,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
             background_style: spResolvedColours,
             background_color: spRawBgColor,
             background_image_url: spRawBgImage,
+            link_preview: spLinkPreview,
             id: Number(sp.id || sp.product_id || 0),
             ...(isProductLike ? { product_id: Number(sp.product_id || sp.id || 0) } : {}),
             title: sp.title || sp.name || "",
@@ -3429,7 +3438,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
       });
     }
 
-    return json(payload);
+    return jsonWithETag(request, payload, cors, 200);
   } catch (e: any) {
     return json({ success: false, error: e?.message || String(e) }, 500);
   }

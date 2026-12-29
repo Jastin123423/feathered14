@@ -1,11 +1,17 @@
 import type { PagesFunction } from "@cloudflare/workers-types";
 import { createNotification } from "../../../utils/createNotification";
+import {
+  normalizeStoredImageUrl,
+  parseCommentCreateInput,
+  toCommentIntOrNull,
+} from "../../../utils/_commentImage";
+import { notifyMentionedUsers } from "../../../utils/_mentions";
 
-type Env = { DB: D1Database };
+type Env = { DB: D1Database; R2?: R2Bucket };
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "POST,OPTIONS",
+  "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, x-user-id",
 };
 
@@ -23,26 +29,30 @@ const toNum = (v: any, fallback = 0) => {
   return Number.isFinite(n) ? n : fallback;
 };
 
-const toStr = (v: any, fallback = "") => (typeof v === "string" ? v : fallback);
-
-export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }) => {
+export const onRequestPost: PagesFunction<Env> = async ({ request, env, params, waitUntil }) => {
   try {
     if (!env.DB) return json({ success: false, error: "DB binding missing" }, 500);
 
     const product_id = toNum((params as any)?.id, 0);
-    const body: any = await request.json().catch(() => ({}));
+    if (!product_id) return json({ success: false, error: "Invalid product id" }, 400);
+
+    const parsed = await parseCommentCreateInput(request, env);
+    if (!parsed.ok) {
+      return json(
+        { success: false, error: parsed.error || "Invalid comment payload" },
+        parsed.status || 400
+      );
+    }
 
     const headerUserId = toNum(request.headers.get("x-user-id"), 0);
-    const bodyUserId = toNum(body.user_id, 0);
+    const bodyUserId = toNum(parsed.user_id_raw, 0);
     const userId = headerUserId || bodyUserId || 0;
 
-    const text = toStr(body.text, "").trim();
-    const image_url = toStr(body.image_url, "").trim() || null;
-    const parent_comment_id =
-      body.parent_comment_id == null ? null : toNum(body.parent_comment_id, 0);
+    const text = parsed.text;
+    const image_url = parsed.image_url;
+    const parent_comment_id = toCommentIntOrNull(parsed.parent_comment_id_raw);
 
-    if (!product_id) return json({ success: false, error: "Invalid product id" }, 400);
-    if (!userId)     return json({ success: false, error: "user_id is required" }, 400);
+    if (!userId) return json({ success: false, error: "user_id is required" }, 400);
     if (!text && !image_url) {
       return json({ success: false, error: "text or image_url is required" }, 400);
     }
@@ -104,6 +114,10 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }
 
     // notifications
     const sellerId = toNum(product.seller_id, 0);
+    const commentPreview = text || (image_url ? "Commented with a photo" : "commented on your product");
+    const replyPreview = text || (image_url ? "Replied with a photo" : "replied to your comment");
+    const notifCtx = { waitUntil } as any;
+
     if (sellerId && sellerId !== userId) {
       try {
         await createNotification(
@@ -113,7 +127,9 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }
           "comment",
           "product",
           product_id,
-          `comment_product_${product_id}`
+          `comment_product_${product_id}`,
+          commentPreview,
+          notifCtx
         );
       } catch (_) {}
     }
@@ -129,13 +145,29 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }
             "reply",
             "product_comment",
             parent_comment_id,
-            `reply_comment_${parent_comment_id}`
+            `reply_comment_${parent_comment_id}`,
+            replyPreview,
+            notifCtx
           );
         } catch (_) {}
       }
     }
 
-    const comment = await env.DB
+    if (text || Array.isArray(parsed.rawFields?.mentioned_user_ids) || Array.isArray(parsed.rawFields?.mentions)) {
+      await notifyMentionedUsers({
+        env,
+        actorId: userId,
+        text,
+        entityType: "product",
+        entityId: product_id,
+        parentId: newId,
+        commentId: newId,
+        explicitMentionIds: parsed.rawFields?.mentioned_user_ids ?? parsed.rawFields?.mentions,
+        waitUntil,
+      });
+    }
+
+    const comment: any = await env.DB
       .prepare(
         `SELECT
            pc.id,
@@ -159,7 +191,11 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }
       .bind(newId)
       .first();
 
-    return json({ success: true, comment }, 201);
+    const normalizedComment = comment
+      ? { ...comment, image_url: normalizeStoredImageUrl(comment.image_url) }
+      : null;
+
+    return json({ success: true, comment: normalizedComment }, 201);
   } catch (err: any) {
     return json(
       { success: false, error: err?.message || "Failed to create review" },

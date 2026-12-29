@@ -1,10 +1,13 @@
 import type { PagesFunction } from "@cloudflare/workers-types";
+import { normalizeStoredImageUrl } from "../../../utils/_commentImage";
 
-type Env = { DB: D1Database };
+export { onRequestPost } from "./comment";
+
+type Env = { DB: D1Database; R2?: R2Bucket };
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET,OPTIONS",
+  "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, x-user-id",
 };
 
@@ -101,9 +104,14 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env, params })
       .bind(viewerId, viewerId, eventId)
       .all();
 
+    const comments = (Array.isArray(results) ? results : []).map((c: any) => ({
+      ...c,
+      image_url: normalizeStoredImageUrl(c.image_url),
+    }));
+
     return json({
       success: true,
-      comments: Array.isArray(results) ? results : [],
+      comments,
     });
   } catch (err: any) {
     return json(

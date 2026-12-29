@@ -1,13 +1,20 @@
 import type { PagesFunction } from "@cloudflare/workers-types";
 import { withNewContentId } from "../utils/ids";
+import { jsonWithETag, withCacheCorsHeaders } from "../utils/_httpCache";
+import {
+  extractLinkPreviewFromRow,
+  isNonMediaMetaItem,
+  sanitizeLinkPreview,
+} from "../utils/_linkPreviewDb";
+import { notifyMentionedUsers } from "../utils/_mentions";
 
 type Env = { DB: D1Database };
 
-const corsHeaders = {
+const corsHeaders = withCacheCorsHeaders({
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
-};
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, x-user-id",
+});
 
 const json = (data: any, status = 200) =>
   new Response(JSON.stringify(data), {
@@ -98,6 +105,7 @@ const normalizePostMedia = (item: any) => {
   // 1) Best source: media_meta with thumb/feed/full
   if (mediaMeta.length > 0) {
     const normalized = mediaMeta
+      .filter((m: any) => !isNonMediaMetaItem(m))
       .map((m: any) => {
         const rawThumb = String(m?.thumbnail_url || m?.thumb || "").trim();
         // A thumbnail must be an image, NEVER a video file
@@ -224,7 +232,7 @@ export const onRequestOptions: PagesFunction = async () => {
   });
 };
 
-export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
+export const onRequestPost: PagesFunction<Env> = async ({ request, env, waitUntil }) => {
   try {
     if (!env.DB) {
       return json(
@@ -259,7 +267,9 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
       filtered_types.push(t || "");
     }
 
-    const mediaMetaFeedUrls = media_meta_arr
+    const mediaOnlyMeta = media_meta_arr.filter((item: any) => !isNonMediaMetaItem(item));
+
+    const mediaMetaFeedUrls = mediaOnlyMeta
       .map((item: any) =>
         String(
           item?.feed ||
@@ -273,7 +283,7 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
       )
       .filter((u: string) => isHttpUrl(u));
 
-    const mediaMetaTypes = media_meta_arr.map((item: any) =>
+    const mediaMetaTypes = mediaOnlyMeta.map((item: any) =>
       String(
         item?.type || inferTypeFromUrl(item?.full || item?.feed || item?.thumb || "")
       ).trim()
@@ -298,9 +308,10 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
     const hasSingle =
       typeof final_media_url === "string" && final_media_url.trim().length > 0;
     const hasMulti = final_multi_urls.length > 0;
-    const hasMeta = media_meta_arr.length > 0;
+    const hasMeta = mediaOnlyMeta.length > 0;
+    const sanitizedLinkPreview = sanitizeLinkPreview(body.link_preview ?? body.linkPreview);
 
-    if (!content && !hasSingle && !hasMulti && !hasMeta) {
+    if (!content && !hasSingle && !hasMulti && !hasMeta && !sanitizedLinkPreview) {
       return json(
         { error: "content or media_url or media_urls is required" },
         400
@@ -377,6 +388,17 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
       }
     }
 
+    const finalLinkPreview =
+      sanitizedLinkPreview && !hasSingle && !hasMulti && !colours
+        ? sanitizedLinkPreview
+        : null;
+
+    if (finalLinkPreview) {
+      media_meta_arr.push({ type: "link_preview", link_preview: finalLinkPreview });
+    }
+
+    const link_preview_json = finalLinkPreview ? JSON.stringify(finalLinkPreview) : null;
+
     const media_urls_json = final_multi_urls.length
       ? JSON.stringify(final_multi_urls)
       : null;
@@ -387,9 +409,12 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
       ? JSON.stringify(media_meta_arr)
       : null;
 
-    // Ensure colours column exists in posts table
+    // Ensure colours and link_preview columns exist in posts table
     try {
       await env.DB.prepare(`ALTER TABLE posts ADD COLUMN colours TEXT`).run();
+    } catch (_) {}
+    try {
+      await env.DB.prepare(`ALTER TABLE posts ADD COLUMN link_preview TEXT`).run();
     } catch (_) {}
 
     // ---- Allocate a hard, globally-unique content ID and insert ----
@@ -401,8 +426,8 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
         return await env.DB.prepare(
           `INSERT INTO posts
              (id, user_id, content, media_url, media_type,
-              media_urls, media_types, media_meta, colours)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              media_urls, media_types, media_meta, colours, link_preview)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
           .bind(
             id,
@@ -413,20 +438,45 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
             media_urls_json,
             media_types_json,
             media_meta_json,
-            colours || null
+            colours || null,
+            link_preview_json
           )
           .run();
       });
       post_id = id;
-    } catch (e: any) {
-      // Fallback 1: schema with colours but without media_meta
+    } catch (e0: any) {
+      // Fallback 0: schema with media_meta and colours, without link_preview column
       try {
         const { id } = await withNewContentId(async (id) => {
           return await env.DB.prepare(
             `INSERT INTO posts
                (id, user_id, content, media_url, media_type,
-                media_urls, media_types, colours)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+                media_urls, media_types, media_meta, colours)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+            .bind(
+              id,
+              user_id,
+              content || null,
+              final_media_url,
+              final_media_type,
+              media_urls_json,
+              media_types_json,
+              media_meta_json,
+              colours || null
+            )
+            .run();
+        });
+        post_id = id;
+      } catch (e: any) {
+        // Fallback 1: schema with colours but without media_meta
+        try {
+          const { id } = await withNewContentId(async (id) => {
+            return await env.DB.prepare(
+              `INSERT INTO posts
+                 (id, user_id, content, media_url, media_type,
+                  media_urls, media_types, colours)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
           )
             .bind(
               id,
@@ -465,6 +515,7 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
         });
         post_id = id;
       }
+      }
     }
 
     const media = insertedWithMediaMeta
@@ -481,6 +532,19 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
           media_urls: media_urls_json,
           media_types: media_types_json,
         });
+
+    const actorId = safeNumber(request.headers.get("x-user-id"), 0) || safeNumber(user_id, 0);
+    if (actorId && post_id && (content || Array.isArray(body.mentioned_user_ids) || Array.isArray(body.mentions))) {
+      await notifyMentionedUsers({
+        env,
+        actorId,
+        text: content,
+        entityType: "post",
+        entityId: post_id,
+        explicitMentionIds: body.mentioned_user_ids ?? body.mentions,
+        waitUntil,
+      });
+    }
 
     return json(
       {
@@ -499,6 +563,7 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
           media_types: media_types_json,
           media_meta: insertedWithMediaMeta ? media_meta_json : null,
           media,
+          link_preview: finalLinkPreview,
           thumb_url: media[0]?.thumb || null,
           feed_url: media[0]?.feed || null,
           full_url: media[0]?.full || null,
@@ -515,7 +580,7 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
   }
 };
 
-export const onRequestGet: PagesFunction<Env> = async ({ env }) => {
+export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   try {
     let rawList: any[] = [];
     if (env?.DB) {
@@ -536,12 +601,14 @@ export const onRequestGet: PagesFunction<Env> = async ({ env }) => {
       const rawMeta = normalizeMediaMetaArray(item?.media_meta);
       const bgItem = rawMeta.find((m: any) => m?.type === "background" || m?.background || m?.colours);
       const colours = item.colours || item.background || bgItem?.colours || bgItem?.background || null;
+      const link_preview = extractLinkPreviewFromRow(item);
 
       return {
         ...item,
         colours,
         background: colours,
         background_style: colours,
+        link_preview,
         media,
         media_count: media.length,
         thumb_url: media[0]?.thumb || (media[0]?.type === "image" ? item.media_url : null),
@@ -556,7 +623,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ env }) => {
       };
     });
 
-    return json(normalized, 200);
+    return jsonWithETag(request, normalized, corsHeaders, 200);
   } catch (err: any) {
     return json(
       { error: "Backend crash", message: String(err?.message ?? err) },

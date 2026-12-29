@@ -1,8 +1,13 @@
 // functions/api/posts/[id]/comments.ts
 import type { PagesFunction } from "@cloudflare/workers-types";
 import { createNotification } from "../../../utils/createNotification";
+import {
+  normalizeStoredImageUrl,
+  parseCommentCreateInput,
+} from "../../../utils/_commentImage";
+import { notifyMentionedUsers } from "../../../utils/_mentions";
 
-type Env = { DB: D1Database };
+type Env = { DB: D1Database; R2?: R2Bucket };
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -95,6 +100,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env, params })
 
     const comments = ((results || []) as any[]).map((c) => ({
       ...c,
+      image_url: normalizeStoredImageUrl(c.image_url),
       is_hidden: !!c.hidden_scope,
       hidden_label:
         c.hidden_scope === "admin"
@@ -114,26 +120,34 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env, params })
 };
 
 /* =========================================================
-   POST /api/posts/:id/comments  👈 FIXED VERSION
+   POST /api/posts/:id/comments
+   Supports both:
+     - application/json: { text, image_url, user_id, parent_comment_id }
+     - multipart/form-data: text, image (or file), image_url, user_id, parent_comment_id
    ========================================================= */
-export const onRequestPost: PagesFunction<Env> = async (context) => {   // 👈 GET FULL CONTEXT
-  const { request, env, params, waitUntil } = context;                   // 👈 DESTRUCTURE waitUntil
+export const onRequestPost: PagesFunction<Env> = async (context) => {
+  const { request, env, params, waitUntil } = context;
   try {
     if (!env.DB) return json({ success: false, error: "DB binding missing" }, 500);
 
     const postId = toInt((params as any)?.id, 0);
     if (!postId) return json({ success: false, error: "Invalid post id" }, 400);
 
-    const body: any = await request.json().catch(() => ({}));
+    const parsed = await parseCommentCreateInput(request, env);
+    if (!parsed.ok) {
+      return json(
+        { success: false, error: parsed.error || "Invalid comment payload" },
+        parsed.status || 400
+      );
+    }
 
-    const text = String(body.text ?? "").trim();
-    const image_url = typeof body.image_url === "string" ? body.image_url.trim() : null;
+    const { text, image_url } = parsed;
 
     const headerUserId = toInt(request.headers.get("x-user-id"), 0);
-    const bodyUserId = toInt(body.user_id, 0);
+    const bodyUserId = toInt(parsed.user_id_raw, 0);
     const userId = headerUserId || bodyUserId || 0;
 
-    const parentCommentId = toIntOrNull(body.parent_comment_id);
+    const parentCommentId = toIntOrNull(parsed.parent_comment_id_raw);
 
     if (!userId) return json({ success: false, error: "user_id is required" }, 400);
     if (!text && !image_url) {
@@ -187,9 +201,12 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {   // 👈 
     }
 
     /* --------------------------------------------------
-       NOTIFICATION LOGIC (FIXED)
+       NOTIFICATION LOGIC
     ---------------------------------------------------*/
     const postOwnerId = toInt(post?.user_id, 0);
+    const notificationPreview =
+      text || (image_url ? (parentCommentId ? "Replied with a photo" : "Commented with a photo") : "");
+    const notifCtx = { waitUntil } as any;
 
     if (parentCommentId && parentComment) {
       const parentOwnerId = toInt(parentComment.user_id, 0);
@@ -202,8 +219,8 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {   // 👈 
           "post_comment",
           parentCommentId,
           `feathered_reply`,
-          text,
-          waitUntil        // 👈 PASS IT HERE
+          notificationPreview,
+          notifCtx
         );
       }
     } else if (postOwnerId && postOwnerId !== userId) {
@@ -211,17 +228,31 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {   // 👈 
         env,
         postOwnerId,
         userId,
-        "comment",           // 👈 Changed from "discuss" to "comment"
+        "comment",
         "post",
         postId,
         `feathered_comment`,
-        text,
-        waitUntil            // 👈 PASS IT HERE
+        notificationPreview,
+        notifCtx
       );
     }
 
+    if (text || Array.isArray(parsed.rawFields?.mentioned_user_ids) || Array.isArray(parsed.rawFields?.mentions)) {
+      await notifyMentionedUsers({
+        env,
+        actorId: userId,
+        text,
+        entityType: "post",
+        entityId: postId,
+        parentId: insertedId,
+        commentId: insertedId,
+        explicitMentionIds: parsed.rawFields?.mentioned_user_ids ?? parsed.rawFields?.mentions,
+        waitUntil,
+      });
+    }
+
     // Return the created comment
-    const comment = await env.DB
+    const comment: any = await env.DB
       .prepare(
         `SELECT
            pc.id, pc.post_id, pc.user_id, pc.text, pc.image_url,
@@ -238,7 +269,14 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {   // 👈 
       .bind(insertedId)
       .first();
 
-    return json({ success: true, comment: comment ?? null }, 201);
+    const normalizedComment = comment
+      ? {
+          ...comment,
+          image_url: normalizeStoredImageUrl(comment.image_url),
+        }
+      : null;
+
+    return json({ success: true, comment: normalizedComment }, 201);
   } catch (err: any) {
     return json(
       { success: false, error: err?.message || "Failed to create comment" },

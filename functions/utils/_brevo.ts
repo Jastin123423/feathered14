@@ -2,7 +2,7 @@
 // Transactional password-reset email delivery via Brevo REST API.
 
 const BREVO_SMTP_ENDPOINT = "https://api.brevo.com/v3/smtp/email";
-const SENDER_NAME = "Feathered Social";
+const SENDER_NAME = "feathered";
 const SENDER_EMAIL = "me@featheredsocial.site";
 const RESET_SUBJECT = "Reset Your Feathered Social Password";
 const APP_LOGO_URL = "https://media.featheredsocial.site/file_00000000fcd8820ebece7f0c251fccf1.png";

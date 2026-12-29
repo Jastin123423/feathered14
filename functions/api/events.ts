@@ -1,13 +1,14 @@
 import type { PagesFunction } from "@cloudflare/workers-types";
 import { withNewContentId } from "../utils/ids";
+import { jsonWithETag, withCacheCorsHeaders } from "../utils/_httpCache";
 
 type Env = { DB: D1Database };
 
-const cors = {
+const cors = withCacheCorsHeaders({
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET,POST,PATCH,DELETE,OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, x-user-id",
-};
+});
 
 const json = (data: any, status = 200) =>
   new Response(JSON.stringify(data), {
@@ -43,13 +44,13 @@ export const onRequest: PagesFunction<Env> = async (context) => {
   if (method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
 
   // GET /api/events
-  if (method === "GET" && path === "/api/events") return handleGetEvents(env, null);
+  if (method === "GET" && path === "/api/events") return handleGetEvents(request, env, null);
 
   // GET /api/groups/:id/events
   if (method === "GET" && path.match(/^\/api\/groups\/\d+\/events$/)) {
     const groupId = getGroupIdFromPath(path);
     if (!groupId) return json({ success: false, error: "Invalid group ID" }, 400);
-    return handleGetEvents(env, groupId);
+    return handleGetEvents(request, env, groupId);
   }
 
   // POST /api/events
@@ -82,7 +83,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
 /* =========================================================
    GET — list events (all or per group), excluding deleted
    ========================================================= */
-async function handleGetEvents(env: Env, groupId: number | null) {
+async function handleGetEvents(request: Request, env: Env, groupId: number | null) {
   try {
     if (!env.DB) return json({ success: false, error: "DB binding missing" }, 500);
 
@@ -101,7 +102,7 @@ async function handleGetEvents(env: Env, groupId: number | null) {
 
     const list = (events.results || []) as any[];
     const eventIds = list.map((e) => Number(e.id)).filter(Boolean);
-    if (!eventIds.length) return json({ success: true, events: [] });
+    if (!eventIds.length) return jsonWithETag(request, { success: true, events: [] }, cors, 200);
 
     const ph = eventIds.map(() => "?").join(",");
 
@@ -170,7 +171,7 @@ async function handleGetEvents(env: Env, groupId: number | null) {
       shares: sharesMap.get(Number(e.id)) || 0,
     }));
 
-    return json({ success: true, events: hydrated });
+    return jsonWithETag(request, { success: true, events: hydrated }, cors, 200);
   } catch (err: any) {
     return json({ success: false, error: err?.message || "Failed to load events" }, 500);
   }

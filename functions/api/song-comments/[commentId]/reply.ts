@@ -1,5 +1,6 @@
 import type { PagesFunction } from "@cloudflare/workers-types";
 import { createNotification } from "../../../utils/createNotification";
+import { notifyMentionedUsers } from "../../../utils/_mentions";
 
 type Env = { DB: D1Database };
 
@@ -30,7 +31,7 @@ const toNum = (v: any, fallback = 0) => {
 const toText = (v: any, fallback = "") =>
   typeof v === "string" ? v.trim() : fallback;
 
-export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }) => {
+export const onRequestPost: PagesFunction<Env> = async ({ request, env, params, waitUntil }) => {
   try {
     if (!env.DB) {
       return json({ success: false, error: "DB binding missing (DB)" }, 500);
@@ -154,8 +155,23 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }
         "comment",
         commentId,
         `song_comment:${commentId}:reply`,
-        "replied to your comment"
+        "replied to your comment",
+        { waitUntil } as any
       );
+    }
+
+    if (text || Array.isArray(body.mentioned_user_ids) || Array.isArray(body.mentions)) {
+      await notifyMentionedUsers({
+        env,
+        actorId: userId,
+        text,
+        entityType: "song",
+        entityId: songId,
+        parentId: replyId,
+        commentId: replyId,
+        explicitMentionIds: body.mentioned_user_ids ?? body.mentions,
+        waitUntil,
+      });
     }
 
     return json(

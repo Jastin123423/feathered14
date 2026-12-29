@@ -2170,6 +2170,8 @@ const CreateGroupFullPageModal: React.FC<{
   onComment,
   onLikeComment,
   initialGroupId,
+  initialPostId,
+  onInitialPostConsumed,
   onPlayAudioTrack,
   onFollow,
   checkIsFollowing,
@@ -2213,6 +2215,7 @@ const CreateGroupFullPageModal: React.FC<{
   const eventsLoadedRef = useRef<boolean>(false);
   const activeGroupIdRef = useRef<number | null>(null);
   const lastHandledInitialGroupIdRef = useRef<number | null>(null);
+  const lastHandledInitialPostIdRef = useRef<number | null>(null);
   // ✅ REMOVED 'Posts' from the tabs - only 3 tabs now
   const [fbTab, setFbTab] = useState<'Your groups' | 'Discover' | 'Invites'>('Your groups');
   const [sortOpen, setSortOpen] = useState(false);
@@ -2389,6 +2392,59 @@ const pendingUploadTypeRef = useRef<'cover' | 'profile' | null>(null);
     } 
   }, [initialGroupId, safeGroups, fetchGroupDetails]);
 
+
+  useEffect(() => {
+    if (!initialPostId) {
+      lastHandledInitialPostIdRef.current = null;
+      return;
+    }
+    const targetPostId = Number(initialPostId);
+    if (!targetPostId || lastHandledInitialPostIdRef.current === targetPostId) return;
+
+    const openTargetPost = (post: any) => {
+      const author =
+        users.find((u: any) => Number(u.id) === Number(post.user_id)) || {
+          id: Number(post.user_id || 0),
+          name: post.name || post.username || 'User',
+          username: post.username || 'user',
+          profile_image_url: post.profile_image_url || '',
+        };
+      const effectivePost = {
+        ...post,
+        group_id: post.group_id || activeGroup?.id || activeGroupId,
+        source: 'group_post',
+        item_type: 'group_post',
+        onCommentAdded: () => fetchUpdatedPost(targetPostId),
+      };
+      lastHandledInitialPostIdRef.current = targetPostId;
+      setSelectedPost(effectivePost);
+      setSelectedPostAuthor(author);
+      setShowPostView(true);
+      onInitialPostConsumed?.();
+    };
+
+    const existing = groupPosts.find((p: any) => Number(p.id) === targetPostId);
+    if (existing) {
+      openTargetPost(existing);
+      return;
+    }
+
+    let cancelled = false;
+    fetch(`/api/group-posts?post_id=${targetPostId}&limit=1`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled) return;
+        const fetched = Array.isArray(data?.posts) ? data.posts[0] : null;
+        if (fetched) {
+          openTargetPost(fetched);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [initialPostId, groupPosts, users, activeGroup, activeGroupId, onInitialPostConsumed]);
 
   useEffect(() => { activeGroupIdRef.current = activeGroupId; }, [activeGroupId]);
   

@@ -1,9 +1,48 @@
 // utils/imageCache.ts
-// UNERA Professional Image Caching & Lazy Loading Engine
-// Data-saving optimization: 0kb downloaded until 3 posts away, cache-first persistence
+// Feathered 3-Tier Distance-Based Media Engine ("Strict 0 KB Unseen Rule")
+// - NONE: 0 KB downloaded (lightweight placeholder)
+// - THUMB_ONLY: tiny thumbnail after 45ms scroll-velocity settle debounce (cancels on fast fling)
+// - FEED: crisp feed variant with cached thumbnail underneath for zero-flash swap
 
 const CACHE_NAME = 'unera-images-v1';
-const CACHE_DURATION = 365 * 24 * 60 * 60 * 1000; // 1 year in milliseconds
+const SW_MEDIA_CACHE_NAME = 'media-feathered-sw-v5';
+const CACHE_DURATION = 365 * 24 * 60 * 60 * 1000; // 1 year
+const SCROLL_SETTLE_DEBOUNCE_MS = 45;
+
+export type MediaLoadTier = 'none' | 'thumb' | 'feed';
+
+const VIDEO_EXT_RE = /\.(mp4|webm|mov|m4v|3gp|avi|mkv|m3u8)(\?|$)/i;
+
+/**
+ * Guards against accidentally putting a video URL into an <img> tag or image preloader.
+ */
+export function isSafeImageUrl(url?: string | null): boolean {
+  if (!url || typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed === 'null' || trimmed === 'undefined') return false;
+  if (VIDEO_EXT_RE.test(trimmed)) return false;
+  return true;
+}
+
+/**
+ * Single-pass deduplication: when thumbUrl === feedUrl (or thumbUrl is absent/invalid),
+ * returns thumb: null so the image is downloaded and cached only once under the feed key.
+ */
+export function dedupeImageVariants(
+  thumbUrl?: string | null,
+  feedUrl?: string | null
+): { thumb: string | null; feed: string | null; isSinglePass: boolean } {
+  const cleanFeed = isSafeImageUrl(feedUrl) ? String(feedUrl).trim() : null;
+  const cleanThumb = isSafeImageUrl(thumbUrl) ? String(thumbUrl).trim() : null;
+
+  if (!cleanFeed && cleanThumb) {
+    return { thumb: null, feed: cleanThumb, isSinglePass: true };
+  }
+  if (!cleanThumb || cleanThumb === cleanFeed) {
+    return { thumb: null, feed: cleanFeed, isSinglePass: true };
+  }
+  return { thumb: cleanThumb, feed: cleanFeed, isSinglePass: false };
+}
 
 // High-speed in-memory set of already downloaded/cached URLs
 const memoryCachedUrls = new Set<string>();
@@ -11,59 +50,50 @@ const memoryCachedUrls = new Set<string>();
 // Asynchronously warm up the memory cache with keys already stored in CacheStorage
 if (typeof window !== 'undefined' && 'caches' in window) {
   try {
-    caches.open(CACHE_NAME).then(async (cache) => {
-      const keys = await cache.keys();
-      for (const req of keys) {
-        memoryCachedUrls.add(req.url);
-      }
-    }).catch(() => {});
-
-    // Also check service worker media cache if present
-    caches.open('media-unera-sw-v3').then(async (cache) => {
-      const keys = await cache.keys();
-      for (const req of keys) {
-        memoryCachedUrls.add(req.url);
-      }
-    }).catch(() => {});
+    [CACHE_NAME, SW_MEDIA_CACHE_NAME].forEach((name) => {
+      caches
+        .open(name)
+        .then(async (cache) => {
+          const keys = await cache.keys();
+          for (const req of keys) {
+            memoryCachedUrls.add(req.url);
+          }
+        })
+        .catch(() => {});
+    });
   } catch {
     // Ignore cache warmup errors in restricted sandbox
   }
 }
 
 export const imageCache = {
-  // Synchronous check if URL is known to be cached
-  isCached(url?: string): boolean {
+  isCached(url?: string | null): boolean {
     if (!url) return false;
     if (url.startsWith('data:') || url.startsWith('blob:')) return true;
     return memoryCachedUrls.has(url);
   },
 
-  // Mark a URL as downloaded & cached
-  markCached(url?: string) {
-    if (!url) return;
+  markCached(url?: string | null) {
+    if (!url || !isSafeImageUrl(url)) return;
     memoryCachedUrls.add(url);
   },
 
-  // Save image response to CacheStorage
   async save(url: string, response: Response) {
-    if (!url || url.startsWith('data:') || url.startsWith('blob:')) return;
+    if (!isSafeImageUrl(url) || url.startsWith('data:') || url.startsWith('blob:')) return;
+    if (!response || response.status !== 200) return;
     this.markCached(url);
     try {
       if (typeof window !== 'undefined' && 'caches' in window) {
         const cache = await caches.open(CACHE_NAME);
         await cache.put(url, response);
       }
-    } catch (error) {
-      console.warn('Failed to cache image:', error);
+    } catch {
+      // Ignore quota/opaque failures
     }
   },
 
-  // Get image from cache
   async get(url: string): Promise<Response | undefined> {
-    if (!url) return undefined;
-    if (this.isCached(url)) {
-      // Memory hit confirmed
-    }
+    if (!isSafeImageUrl(url)) return undefined;
     try {
       if (typeof window !== 'undefined' && 'caches' in window) {
         const cache = await caches.open(CACHE_NAME);
@@ -72,6 +102,12 @@ export const imageCache = {
           this.markCached(url);
           return response;
         }
+        const swCache = await caches.open(SW_MEDIA_CACHE_NAME);
+        const swResponse = await swCache.match(url);
+        if (swResponse) {
+          this.markCached(url);
+          return swResponse;
+        }
       }
       return undefined;
     } catch {
@@ -79,12 +115,10 @@ export const imageCache = {
     }
   },
 
-  // Preload and cache image with priority
   async preload(url: string, priority: 'low' | 'high' = 'high'): Promise<void> {
-    if (!url || this.isCached(url)) return;
+    if (!isSafeImageUrl(url) || this.isCached(url)) return;
 
     try {
-      // Check CacheStorage first
       const cached = await this.get(url);
       if (cached) return;
 
@@ -92,22 +126,20 @@ export const imageCache = {
         mode: 'cors',
         cache: 'force-cache',
       };
-      
-      // Use Fetch Priority API if available
+
       if ('priority' in Request.prototype) {
         (fetchOptions as any).priority = priority;
       }
 
       const response = await fetch(url, fetchOptions);
-      if (response && response.ok) {
+      if (response && response.ok && response.status === 200) {
         await this.save(url, response.clone());
       }
-    } catch (error) {
+    } catch {
       // Ignore background preload failures gracefully
     }
   },
 
-  // Clear old cached items exceeding duration
   async clearOld() {
     try {
       if (typeof window === 'undefined' || !('caches' in window)) return;
@@ -127,101 +159,131 @@ export const imageCache = {
     } catch {
       // Ignore errors
     }
-  }
+  },
 };
 
 /* =========================================================================
-   SINGLETON INTERSECTION OBSERVERS FOR DATA-SAVING LAZY LOADING
-   - Stage 1: ~3 posts before view screen (~1500px threshold) -> download thumbnail
-   - Stage 2: ~1 post before view screen (~500px threshold)  -> download feed image
+   SINGLETON 3-TIER DISTANCE INTERSECTION OBSERVERS
+   - Home Feed & Events:
+     * FEED: 0..2 posts from viewport (rootMargin: 900px)
+     * THUMB_ONLY: 3..4 posts from viewport (rootMargin: 2000px) + 45ms settle debounce
+     * Beyond 4 posts: 0 KB downloaded
+   - MarketPoint 2-Column Grid:
+     * FEED: 0..4 tiles (~2 rows, rootMargin: 750px)
+     * THUMB_ONLY: 5..8 tiles (~4 rows, rootMargin: 1650px) + 45ms settle debounce
+     * Beyond 8 tiles: 0 KB downloaded
    ========================================================================= */
 
 type ObserverCallback = () => void;
 
-const thumbCallbacks = new WeakMap<Element, ObserverCallback>();
-const feedCallbacks = new WeakMap<Element, ObserverCallback>();
+interface DebouncedObserverGroup {
+  observer: IntersectionObserver | null;
+  callbacks: WeakMap<Element, ObserverCallback>;
+  timers: WeakMap<Element, number>;
+  rootMargin: string;
+  debounceMs: number;
+}
 
-let thumbObserver: IntersectionObserver | null = null;
-let feedObserver: IntersectionObserver | null = null;
+function createObserverGroup(rootMargin: string, debounceMs: number): DebouncedObserverGroup {
+  return {
+    observer: null,
+    callbacks: new WeakMap<Element, ObserverCallback>(),
+    timers: new WeakMap<Element, number>(),
+    rootMargin,
+    debounceMs,
+  };
+}
 
-function getThumbObserver(): IntersectionObserver | null {
+function getObserver(group: DebouncedObserverGroup): IntersectionObserver | null {
   if (typeof window === 'undefined' || !('IntersectionObserver' in window)) return null;
-  if (!thumbObserver) {
-    thumbObserver = new IntersectionObserver(
+  if (!group.observer) {
+    group.observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
+          const el = entry.target;
+          const existingTimer = group.timers.get(el);
+
           if (entry.isIntersecting) {
-            const cb = thumbCallbacks.get(entry.target);
-            if (cb) {
-              thumbCallbacks.delete(entry.target);
-              thumbObserver?.unobserve(entry.target);
+            const cb = group.callbacks.get(el);
+            if (!cb) continue;
+
+            if (group.debounceMs <= 0) {
+              group.callbacks.delete(el);
+              group.observer?.unobserve(el);
               cb();
+            } else if (existingTimer === undefined) {
+              // 45ms scroll-velocity settle debounce: cancels automatically if user flings past
+              const timerId = window.setTimeout(() => {
+                group.timers.delete(el);
+                const pendingCb = group.callbacks.get(el);
+                if (pendingCb) {
+                  group.callbacks.delete(el);
+                  group.observer?.unobserve(el);
+                  pendingCb();
+                }
+              }, group.debounceMs);
+              group.timers.set(el, timerId);
             }
+          } else if (existingTimer !== undefined) {
+            // Fast fling left the horizon before 45ms settle -> cancel prefetch (0 KB wasted!)
+            window.clearTimeout(existingTimer);
+            group.timers.delete(el);
           }
         }
       },
       {
         root: null,
-        rootMargin: '1500px 0px 1500px 0px', // ~3 posts ahead
+        rootMargin: group.rootMargin,
         threshold: 0,
       }
     );
   }
-  return thumbObserver;
+  return group.observer;
 }
 
-function getFeedObserver(): IntersectionObserver | null {
-  if (typeof window === 'undefined' || !('IntersectionObserver' in window)) return null;
-  if (!feedObserver) {
-    feedObserver = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            const cb = feedCallbacks.get(entry.target);
-            if (cb) {
-              feedCallbacks.delete(entry.target);
-              feedObserver?.unobserve(entry.target);
-              cb();
-            }
-          }
-        }
-      },
-      {
-        root: null,
-        rootMargin: '1500px 0px 1500px 0px', // ~3 posts ahead: feed image loads when 3 posts before view screen, 0kb outside
-        threshold: 0,
-      }
-    );
-  }
-  return feedObserver;
-}
-
-export function observeForThumbnail(el: Element, cb: ObserverCallback): () => void {
-  const obs = getThumbObserver();
+function observeWithGroup(
+  group: DebouncedObserverGroup,
+  el: Element,
+  cb: ObserverCallback
+): () => void {
+  const obs = getObserver(group);
   if (!obs) {
-    // If no observer support, trigger immediately
     cb();
     return () => {};
   }
-  thumbCallbacks.set(el, cb);
+  group.callbacks.set(el, cb);
   obs.observe(el);
   return () => {
-    thumbCallbacks.delete(el);
+    const t = group.timers.get(el);
+    if (t !== undefined) {
+      window.clearTimeout(t);
+      group.timers.delete(el);
+    }
+    group.callbacks.delete(el);
     obs.unobserve(el);
   };
+}
+
+// Home Feed & Events observers
+const feedStageObserver = createObserverGroup('900px 0px 900px 0px', 0);
+const thumbStageObserver = createObserverGroup('2000px 0px 2000px 0px', SCROLL_SETTLE_DEBOUNCE_MS);
+
+// MarketPoint 2-column grid observers
+const gridFeedStageObserver = createObserverGroup('750px 0px 750px 0px', 0);
+const gridThumbStageObserver = createObserverGroup('1650px 0px 1650px 0px', SCROLL_SETTLE_DEBOUNCE_MS);
+
+export function observeForThumbnail(el: Element, cb: ObserverCallback): () => void {
+  return observeWithGroup(thumbStageObserver, el, cb);
 }
 
 export function observeForFeed(el: Element, cb: ObserverCallback): () => void {
-  const obs = getFeedObserver();
-  if (!obs) {
-    // If no observer support, trigger immediately
-    cb();
-    return () => {};
-  }
-  feedCallbacks.set(el, cb);
-  obs.observe(el);
-  return () => {
-    feedCallbacks.delete(el);
-    obs.unobserve(el);
-  };
+  return observeWithGroup(feedStageObserver, el, cb);
+}
+
+export function observeForGridThumbnail(el: Element, cb: ObserverCallback): () => void {
+  return observeWithGroup(gridThumbStageObserver, el, cb);
+}
+
+export function observeForGridFeed(el: Element, cb: ObserverCallback): () => void {
+  return observeWithGroup(gridFeedStageObserver, el, cb);
 }

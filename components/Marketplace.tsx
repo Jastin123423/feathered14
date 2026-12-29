@@ -3,86 +3,34 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { User, Product } from '../types';
 import { MARKETPLACE_CATEGORIES, MARKETPLACE_COUNTRIES } from '../constants';
-import { imageCache, observeForThumbnail, observeForFeed } from '../utils/imageCache';
+import { SeamlessImage } from './SeamlessImage';
 import { PostUploadProgressBanner, PostUploadState } from './PostUploadProgress';
 import { PostMenu } from './Post/PostMenu';
 import { VerifiedBadge } from './VerifiedBadge';
 
 // ==================== OPTIMIZED DATA-SAVING MARKETPLACE IMAGE ====================
+// 2-column grid 3-tier distance policy: 0..4 tiles = FEED, 5..8 tiles = THUMB (45ms settle), >8 = 0 KB
 
 const OptimizedMarketplaceImage: React.FC<{
   thumbUrl?: string;
   feedUrl?: string;
   alt: string;
   className?: string;
-}> = ({ thumbUrl, feedUrl, alt, className = "w-full h-full object-cover" }) => {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const targetFeed = feedUrl || thumbUrl || '';
-  const targetThumb = thumbUrl || feedUrl || '';
-
-  const isPreCached = imageCache.isCached(targetFeed) || imageCache.isCached(targetThumb);
-
-  const [activeSrc, setActiveSrc] = useState<string>(() => {
-    if (imageCache.isCached(targetFeed)) return targetFeed;
-    if (imageCache.isCached(targetThumb)) return targetThumb;
-    return '';
-  });
-  const [isLoaded, setIsLoaded] = useState<boolean>(isPreCached);
-
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-
-    if (imageCache.isCached(targetFeed)) {
-      setActiveSrc(targetFeed);
-      setIsLoaded(true);
-      return;
+}> = React.memo(({ thumbUrl, feedUrl, alt, className = "w-full h-full object-cover" }) => (
+  <SeamlessImage
+    thumbUrl={thumbUrl}
+    feedUrl={feedUrl}
+    alt={alt}
+    mode="grid"
+    className="w-full h-full bg-[#0F172A]"
+    imgClassName={className}
+    fallback={
+      <div className="w-full h-full bg-gradient-to-br from-[#0F172A] to-[#1E293B] flex items-center justify-center">
+        <i className="fas fa-bag-shopping text-[#334155] text-2xl"></i>
+      </div>
     }
-
-    // Stage 1: Load thumbnail when within 1500px (~3 rows ahead)
-    const cleanupThumb = observeForThumbnail(el, () => {
-      if (!activeSrc && targetThumb) {
-        setActiveSrc(targetThumb);
-        imageCache.markCached(targetThumb);
-      }
-    });
-
-    // Stage 2: Upgrade to feed resolution when within 500px (~1 row ahead)
-    const cleanupFeed = observeForFeed(el, () => {
-      if (targetFeed) {
-        setActiveSrc(targetFeed);
-        imageCache.markCached(targetFeed);
-      }
-    });
-
-    return () => {
-      cleanupThumb();
-      cleanupFeed();
-    };
-  }, [targetThumb, targetFeed, activeSrc]);
-
-  return (
-    <div ref={containerRef} className="w-full h-full bg-[#0F172A] relative overflow-hidden flex items-center justify-center">
-      {activeSrc ? (
-        <img
-          src={activeSrc}
-          alt={alt}
-          className={`${className} transition-opacity duration-300 ${isLoaded ? 'opacity-100' : 'opacity-0'}`}
-          onLoad={() => {
-            setIsLoaded(true);
-            if (activeSrc) imageCache.markCached(activeSrc);
-          }}
-          loading="lazy"
-          decoding="async"
-        />
-      ) : (
-        <div className="w-full h-full bg-gradient-to-br from-[#0F172A] to-[#1E293B] flex items-center justify-center">
-          <i className="fas fa-bag-shopping text-[#334155] text-2xl"></i>
-        </div>
-      )}
-    </div>
-  );
-};
+  />
+));
 
 // ==================== NATIVE APP DETECTION ====================
 

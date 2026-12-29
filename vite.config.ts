@@ -1,6 +1,7 @@
 import path from 'path';
 import { defineConfig, loadEnv, Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+import { fetchLinkPreviewMetadata } from './functions/utils/_linkPreview';
 
 const devPosts: any[] = [];
 const devShares: any[] = [];
@@ -28,7 +29,7 @@ function apiDevPlugin(): Plugin {
         }
 
         if (pathname === '/api/link-preview') {
-          const targetUrl = url.searchParams.get('url');
+          const targetUrl = url.searchParams.get('url')?.trim() || '';
           if (!targetUrl) {
             res.statusCode = 400;
             return res.end(JSON.stringify({ success: false, error: 'URL required' }));
@@ -36,127 +37,31 @@ function apiDevPlugin(): Plugin {
 
           (async () => {
             try {
-              let parsedUrl: URL;
-              try {
-                parsedUrl = new URL(targetUrl);
-              } catch {
-                res.statusCode = 400;
-                return res.end(JSON.stringify({ success: false, error: 'Invalid URL' }));
-              }
-
-              const domain = parsedUrl.hostname.replace('www.', '');
-
-              if (domain.includes('youtube.com') || domain.includes('youtu.be')) {
-                let videoId = '';
-                if (domain.includes('youtu.be')) {
-                  videoId = parsedUrl.pathname.slice(1).split('/')[0];
-                } else if (parsedUrl.searchParams.has('v')) {
-                  videoId = parsedUrl.searchParams.get('v') || '';
-                } else if (parsedUrl.pathname.includes('/shorts/')) {
-                  videoId = parsedUrl.pathname.split('/shorts/')[1]?.split('/')[0] || '';
-                }
-
-                if (videoId) {
-                  let ytTitle = 'YouTube Video';
-                  let ytAuthor = 'YouTube';
-                  try {
-                    const ytRes = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(targetUrl)}&format=json`);
-                    if (ytRes.ok) {
-                      const ytData: any = await ytRes.json();
-                      ytTitle = ytData.title || ytTitle;
-                      ytAuthor = ytData.author_name || ytAuthor;
-                    }
-                  } catch {}
-
-                  return res.end(
-                    JSON.stringify({
-                      success: true,
-                      data: {
-                        url: targetUrl,
-                        title: ytTitle,
-                        description: `Watch on YouTube • ${ytAuthor}`,
-                        image: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-                        domain: 'youtube.com',
-                      },
-                    })
-                  );
-                }
-              }
-
-              const controller = new AbortController();
-              const timeoutId = setTimeout(() => controller.abort(), 5000);
-
-              const response = await fetch(targetUrl, {
-                signal: controller.signal,
-                headers: {
-                  'User-Agent': 'Mozilla/5.0 (compatible; FacebookExternalHit/1.1; +http://www.facebook.com/externalhit_uatext.php)',
-                  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                },
-              });
-              clearTimeout(timeoutId);
-
-              if (!response.ok) {
-                throw new Error(`HTTP ${response.status}`);
-              }
-
-              const html = await response.text();
-
-              const getMeta = (tag: string) => {
-                const r1 = new RegExp(`<meta\\s+[^>]*(?:property|name)=["']${tag}["'][^>]*content=["']([^"']*)["']`, 'i');
-                const m1 = html.match(r1);
-                if (m1?.[1]) return m1[1];
-                const r2 = new RegExp(`<meta\\s+[^>]*content=["']([^"']*)["'][^>]*(?:property|name)=["']${tag}["']`, 'i');
-                const m2 = html.match(r2);
-                return m2?.[1] || null;
-              };
-
-              const titleMatch = html.match(/<title[^>]*>([^<]*)<\/title>/i);
-              const ogTitle = getMeta('og:title');
-              const twitterTitle = getMeta('twitter:title');
-              const title = ogTitle || twitterTitle || titleMatch?.[1]?.trim() || domain;
-
-              const ogDesc = getMeta('og:description');
-              const twitterDesc = getMeta('twitter:description');
-              const metaDesc = getMeta('description');
-              const description = ogDesc || twitterDesc || metaDesc || `Visit ${domain} for more information.`;
-
-              let ogImage = getMeta('og:image') || getMeta('twitter:image');
-              if (ogImage && !ogImage.startsWith('http')) {
-                try {
-                  ogImage = new URL(ogImage, targetUrl).href;
-                } catch {
-                  ogImage = null;
-                }
+              const result = await fetchLinkPreviewMetadata(targetUrl);
+              if (!result.ok || !result.data) {
+                res.statusCode = result.status || 400;
+                res.setHeader('Cache-Control', 'no-store');
+                return res.end(
+                  JSON.stringify({
+                    success: false,
+                    error: result.error || 'Unable to preview link',
+                  })
+                );
               }
 
               res.statusCode = 200;
+              res.setHeader('Cache-Control', 'public, max-age=1800');
               return res.end(
                 JSON.stringify({
                   success: true,
-                  data: {
-                    url: targetUrl,
-                    title: title.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').trim(),
-                    description: description.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').trim(),
-                    image: ogImage || null,
-                    domain,
-                  },
+                  ...result.data,
+                  data: result.data,
                 })
               );
             } catch {
-              const domain = new URL(targetUrl).hostname.replace('www.', '');
-              res.statusCode = 200;
-              return res.end(
-                JSON.stringify({
-                  success: true,
-                  data: {
-                    url: targetUrl,
-                    title: domain,
-                    description: `Visit ${domain} for more information.`,
-                    image: null,
-                    domain,
-                  },
-                })
-              );
+              res.statusCode = 500;
+              res.setHeader('Cache-Control', 'no-store');
+              return res.end(JSON.stringify({ success: false, error: 'Failed to fetch link preview' }));
             }
           })();
           return;
@@ -764,6 +669,17 @@ function apiDevPlugin(): Plugin {
           return res.end(JSON.stringify({ success: false, error: 'Post not found' }));
         }
 
+        if (pathname === '/api/comments/upload-image' && req.method === 'POST') {
+          res.statusCode = 201;
+          return res.end(
+            JSON.stringify({
+              success: true,
+              image_url: 'https://media.featheredsocial.site/comments/images/dev-placeholder.jpg',
+              url: 'https://media.featheredsocial.site/comments/images/dev-placeholder.jpg',
+            })
+          );
+        }
+
         if (pathname.startsWith('/api/posts/') && (pathname.endsWith('/comments') || pathname.endsWith('/comment'))) {
           const parts = pathname.split('/');
           const postId = Number(parts[3] || 0);
@@ -774,18 +690,25 @@ function apiDevPlugin(): Plugin {
             return req.on('end', () => {
               try {
                 const parsed = JSON.parse(body || '{}');
+                const imgUrl = typeof parsed.image_url === 'string' && parsed.image_url.trim()
+                  ? parsed.image_url.trim()
+                  : null;
+                res.statusCode = 201;
                 return res.end(JSON.stringify({
                   success: true,
                   comment: {
                     id: Date.now(),
                     post_id: postId,
-                    text: parsed.text || 'Great post!',
+                    text: typeof parsed.text === 'string' ? parsed.text : '',
+                    image_url: imgUrl,
+                    parent_comment_id: parsed.parent_comment_id ?? null,
                     user_id: parsed.user_id || 1,
                     created_at: new Date().toISOString(),
                   },
                 }));
               } catch {
-                return res.end(JSON.stringify({ success: true, comment: { id: Date.now(), text: 'Nice!' } }));
+                res.statusCode = 201;
+                return res.end(JSON.stringify({ success: true, comment: { id: Date.now(), text: '', image_url: null } }));
               }
             });
           }

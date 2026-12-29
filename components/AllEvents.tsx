@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import { User } from "../types";
 import { PostUploadProgressBanner, PostUploadState } from "./PostUploadProgress";
 import { PostMenu } from "./Post/PostMenu";
+import { SeamlessImage } from "./SeamlessImage";
 
 // ========== API HELPERS ==========
 const authHeaders = () => {
@@ -1150,11 +1151,18 @@ const EventCard: React.FC<{
     >
       <div className="relative h-40 overflow-hidden">
         {event.cover_url && !imageError ? (
-          <img
-            src={event.cover_url}
+          <SeamlessImage
+            thumbUrl={(event as any).cover_thumb || (event as any).thumb_url || undefined}
+            feedUrl={event.cover_url}
             alt={event.title}
-            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700"
-            onError={() => setImageError(true)}
+            mode="feed"
+            className="w-full h-full"
+            imgClassName="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700"
+            fallback={
+              <div className="w-full h-full bg-gradient-to-br from-[#1877F2] to-[#45BD62] flex items-center justify-center">
+                <i className="fas fa-calendar text-white/30 text-6xl"></i>
+              </div>
+            }
           />
         ) : (
           <div className="w-full h-full bg-gradient-to-br from-[#1877F2] to-[#45BD62] flex items-center justify-center">

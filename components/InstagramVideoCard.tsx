@@ -330,23 +330,9 @@ export const InstagramVideoCard: React.FC<InstagramVideoCardProps> = ({
     activePost?.comments,
   ]);
 
-  // Background comment count fetch if commentsCount is zero
-  useEffect(() => {
-    if (activePostId && commentsCount === 0) {
-      const viewerId = currentUser?.id || 0;
-      apiFetch(`/api/posts/${activePostId}/comments?viewerId=${viewerId}`)
-        .then((data) => {
-          const list = Array.isArray(data) ? data : (Array.isArray(data?.comments) ? data.comments : []);
-          if (list.length > 0) {
-            setComments(list);
-            setCommentsCount((prev) => Math.max(prev, list.length));
-          }
-        })
-        .catch(() => {});
-    }
-  }, [activePostId]);
-
-  // Normal Post Reactions endpoint: GET /api/posts/:id/reactions
+  // Zero-waste rule: never fetch comments on mount when commentsCount === 0,
+  // and never fire GET /api/posts/:id/reactions?limit=100 on card mount.
+  // Use feed-embedded reaction/comment counts and fetch lazily only when the user opens sheets.
   const fetchReactions = useCallback(async () => {
     if (!activePostId) return;
     try {
@@ -377,10 +363,6 @@ export const InstagramVideoCard: React.FC<InstagramVideoCardProps> = ({
       console.warn('Failed to load reactions:', err);
     }
   }, [activePostId, currentUser?.id]);
-
-  useEffect(() => {
-    fetchReactions();
-  }, [fetchReactions]);
 
   // Reaction emojis and summary text (identical to normal post)
   const reactionsArr = serverReactions.length > 0
@@ -796,34 +778,27 @@ export const InstagramVideoCard: React.FC<InstagramVideoCardProps> = ({
   const handlePlaying = () => {
     setIsMediaReady(true);
     setIsPlaying(true);
+    // Inline feed videos default to 720p to save mobile data; user can manually toggle 1080p HD.
+  };
 
-    // Intelligently check if connection and conditions allow 1080p upgrade
-    if (
-      currentQuality === '720p' &&
-      url1080 &&
-      url1080 !== url720 &&
-      !hasAttemptedUpgradeRef.current
-    ) {
-      if (smoothPlaybackTimerRef.current) {
-        clearTimeout(smoothPlaybackTimerRef.current);
-      }
-      // Wait for 3.5s of smooth uninterrupted 720p playback
-      smoothPlaybackTimerRef.current = setTimeout(() => {
-        const net = getNetworkCondition();
-        if (net.canUpgradeTo1080p && videoRef.current && !videoRef.current.paused) {
-          hasAttemptedUpgradeRef.current = true;
-          pendingSeekTimeRef.current = videoRef.current.currentTime || 0;
-          setCurrentQuality('1080p');
-          setCurrentSource(url1080);
-        }
-      }, 3500);
+  const handleToggleQuality = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!url1080 || !url720 || url1080 === url720) return;
+    const currentPos = videoRef.current?.currentTime || 0;
+    pendingSeekTimeRef.current = currentPos;
+    if (currentQuality === '720p') {
+      setCurrentQuality('1080p');
+      setCurrentSource(url1080);
+    } else {
+      setCurrentQuality('720p');
+      setCurrentSource(url720);
     }
   };
 
   const handleBufferingOrStall = () => {
-    // If buffering happens after upgrading to 1080p, drop back to 720p immediately
+    // If buffering/error occurs while in 1080p, fall back to 720p preserving currentTime
     if (currentQuality === '1080p' && url720 && url720 !== url1080) {
-      hasAttemptedUpgradeRef.current = true; // prevent re-upgrade
+      hasAttemptedUpgradeRef.current = true;
       if (videoRef.current) {
         pendingSeekTimeRef.current = videoRef.current.currentTime || 0;
       }
@@ -1410,16 +1385,26 @@ export const InstagramVideoCard: React.FC<InstagramVideoCardProps> = ({
             onPlaying={handlePlaying}
             onWaiting={handleBufferingOrStall}
             onStalled={handleBufferingOrStall}
+            onError={handleBufferingOrStall}
             onEnded={() => setIsPlaying(false)}
             className="w-full h-full object-cover object-center z-[1]"
           />
         )}
 
-        {/* Quality indicator badge (shows HD badge when upgraded to 1080p) */}
-        {hasStartedPlayback && currentQuality === '1080p' && isPlaying && (
-          <div className="absolute top-3 left-3 z-20 px-2 py-0.5 rounded bg-black/60 backdrop-blur-md border border-white/20 text-[#38BDF8] text-[10px] font-bold tracking-wider pointer-events-none">
-            HD
-          </div>
+        {/* Manual 720p / 1080p HD Quality Toggle (preserves currentTime, falls back to 720p on error) */}
+        {hasStartedPlayback && url1080 && url720 && url1080 !== url720 && (
+          <button
+            type="button"
+            onClick={handleToggleQuality}
+            title={currentQuality === '1080p' ? 'Switch to 720p Data Saver' : 'Switch to 1080p HD'}
+            className={`absolute top-3 left-3 z-20 px-2.5 py-1 rounded-md backdrop-blur-md border text-[10px] font-bold tracking-wider transition-all active:scale-95 ${
+              currentQuality === '1080p'
+                ? 'bg-[#1877F2]/85 border-[#38BDF8]/60 text-white shadow-md'
+                : 'bg-black/60 hover:bg-black/80 border-white/20 text-[#CBD5E1]'
+            }`}
+          >
+            {currentQuality === '1080p' ? '1080p HD' : '720p • HD'}
+          </button>
         )}
 
         {/* Play / Pause Ripple Indicator */}

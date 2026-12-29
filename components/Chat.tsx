@@ -3,6 +3,12 @@ import React, { useEffect, useMemo, useRef, useState, useCallback } from "react"
 import { User, Message } from "../types";
 import { StickerPicker, EmojiPicker } from "./Pickers";
 import { CallScreen } from "./CallScreen";
+import {
+  createForegroundPoller,
+  sendThrottledHeartbeat,
+  PRESENCE_HEARTBEAT_INTERVAL_MS,
+  PRESENCE_HEARTBEAT_MIN_GUARD_MS,
+} from "../utils/foregroundPoller";
 
 /* ============================================================
    ✅ CACHE HELPERS FOR LOCAL ATTACHMENT CACHING
@@ -1431,13 +1437,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ currentUser, recipient, 
 
   const heartbeat = useCallback(async () => {
     if (!currentUserId) return;
-    try {
-      await apiFetch(
-        "/api/presence/heartbeat",
-        { method: "POST", body: JSON.stringify({ user_id: currentUserId }) },
-        currentUserId
-      );
-    } catch {}
+    await sendThrottledHeartbeat(currentUserId);
   }, [currentUserId]);
 
   const fetchRecipientPresence = useCallback(async () => {
@@ -1454,44 +1454,42 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ currentUser, recipient, 
   useEffect(() => {
     fetchHistory();
 
-    if (pollRef.current) window.clearInterval(pollRef.current);
-    // ✅ Only poll when user is at bottom (not reading old messages)
-    pollRef.current = window.setInterval(() => {
-      if (document.visibilityState === "visible" && shouldStickToBottomRef.current) {
-        fetchHistory();
-      }
-    }, 8000);
+    // Foreground-only message history polling when user is at bottom (0 in background)
+    const stopHistoryPoll = createForegroundPoller(
+      () => {
+        if (shouldStickToBottomRef.current) {
+          return fetchHistory();
+        }
+      },
+      () => 8000,
+      { minGapMs: 4000, runImmediately: false, runOnResume: true }
+    );
 
     return () => {
+      stopHistoryPoll();
       if (pollRef.current) window.clearInterval(pollRef.current);
       pollRef.current = null;
     };
   }, [recipient?.id, currentUserId, fetchHistory]);
 
   useEffect(() => {
-    heartbeat();
-    fetchRecipientPresence();
+    // Shared 75s foreground-only presence heartbeat with 60s global min guard
+    const stopHeartbeat = createForegroundPoller(
+      () => heartbeat(),
+      () => PRESENCE_HEARTBEAT_INTERVAL_MS,
+      { minGapMs: PRESENCE_HEARTBEAT_MIN_GUARD_MS, runImmediately: true, runOnResume: true }
+    );
 
-    const hb = window.setInterval(() => {
-      if (document.visibilityState === "visible") heartbeat();
-    }, 15000);
-
-    const pr = window.setInterval(() => {
-      if (document.visibilityState === "visible") fetchRecipientPresence();
-    }, 8000);
-
-    const onVis = () => {
-      if (document.visibilityState === "visible") {
-        heartbeat();
-        fetchRecipientPresence();
-      }
-    };
-    document.addEventListener("visibilitychange", onVis);
+    // Foreground-only recipient presence check (15s interval, 0 in background)
+    const stopPresence = createForegroundPoller(
+      () => fetchRecipientPresence(),
+      () => 15_000,
+      { minGapMs: 8_000, runImmediately: true, runOnResume: true }
+    );
 
     return () => {
-      window.clearInterval(hb);
-      window.clearInterval(pr);
-      document.removeEventListener("visibilitychange", onVis);
+      stopHeartbeat();
+      stopPresence();
     };
   }, [heartbeat, fetchRecipientPresence]);
 
@@ -1721,32 +1719,37 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ currentUser, recipient, 
     }
   };
 
+  // Adaptive foreground-only incoming call polling in Chat window:
+  // 1.5s while ringing, 5s while chat window is open, 0 in background.
   useEffect(() => {
     if (!currentUserId) return;
-    const t = window.setInterval(async () => {
-      try {
-        if (document.visibilityState !== "visible") return;
-        if (callOpen && callPhase !== "ended") return;
-        const res = await apiFetch("/api/calls/incoming", {}, currentUserId);
-        const c = res?.call || null;
-        if (c?.id && c?.status === "ringing") {
-          const cid = String(c.id);
-          if (lastIncomingShownRef.current === cid && callOpen) return;
-          lastIncomingShownRef.current = cid;
-          setIncomingPopup(c);
-          const callerId = safeNum(c.caller_id);
-          const callerName = safeStr(c.caller_name || c.caller_username || "");
-          const callerAvatar = (c.caller_avatar || c.caller_profile_image_url || null) as string | null;
-          setCallPeer(callerId, callerName || "User", callerAvatar);
-          if (!callerName) fetchUserLite(callerId).then((u) => setCallPeer(callerId, u.name || "User", u.avatar));
-          setCallMode(c.call_type === "video" ? "video" : "voice");
-          setCallPhase("incoming");
-          setCallOpen(true);
-          startRingtone("incoming");
-        }
-      } catch {}
-    }, 1200);
-    return () => window.clearInterval(t);
+    const stopCallPoll = createForegroundPoller(
+      async () => {
+        try {
+          if (callOpen && callPhase !== "ended") return;
+          const res = await apiFetch("/api/calls/incoming", {}, currentUserId);
+          const c = res?.call || null;
+          if (c?.id && c?.status === "ringing") {
+            const cid = String(c.id);
+            if (lastIncomingShownRef.current === cid && callOpen) return;
+            lastIncomingShownRef.current = cid;
+            setIncomingPopup(c);
+            const callerId = safeNum(c.caller_id);
+            const callerName = safeStr(c.caller_name || c.caller_username || "");
+            const callerAvatar = (c.caller_avatar || c.caller_profile_image_url || null) as string | null;
+            setCallPeer(callerId, callerName || "User", callerAvatar);
+            if (!callerName) fetchUserLite(callerId).then((u) => setCallPeer(callerId, u.name || "User", u.avatar));
+            setCallMode(c.call_type === "video" ? "video" : "voice");
+            setCallPhase("incoming");
+            setCallOpen(true);
+            startRingtone("incoming");
+          }
+        } catch {}
+      },
+      () => (callPhase === "incoming" ? 1500 : 5000),
+      { minGapMs: 1200, runImmediately: false, runOnResume: true }
+    );
+    return () => stopCallPoll();
   }, [currentUserId, callOpen, callPhase]);
 
   const acceptIncomingCall = async () => {

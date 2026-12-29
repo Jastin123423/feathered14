@@ -5,6 +5,12 @@ import { NotificationDropdown } from './Notifications';
 import { useNavigate } from 'react-router-dom';
 import { VerifiedBadge } from './VerifiedBadge';
 import { FeatheredLogo } from './FeatheredLogo';
+import {
+  createForegroundPoller,
+  sendThrottledHeartbeat,
+  PRESENCE_HEARTBEAT_INTERVAL_MS,
+  PRESENCE_HEARTBEAT_MIN_GUARD_MS,
+} from '../utils/foregroundPoller';
 
 const getUserAvatarUrl = (user: any) => {
   const url = user?.profile_image_url || user?.avatar_url || user?.avatar;
@@ -183,15 +189,20 @@ export const MenuOverlay: React.FC<MenuOverlayProps> = ({
             </div>
           ))}
 
-          <div
-            className="flex items-center justify-between p-3 rounded-xl bg-[#162137]/50 border border-[#1E293B]/50 hover:bg-[#EF4444]/15 hover:border-[#EF4444]/40 cursor-pointer transition-colors mt-2 text-[#F87171]"
-            onClick={onLogout}
-          >
-            <div className="flex items-center gap-3">
-              <i className="fas fa-sign-out-alt text-lg w-6 text-center"></i>
-              <span className="font-medium text-[20px]" style={{ fontSize: '20px' }}>Log Out</span>
+          {currentUser && (
+            <div
+              className="flex items-center justify-between p-3 rounded-xl bg-[#162137]/50 border border-[#1E293B]/50 hover:bg-[#EF4444]/15 hover:border-[#EF4444]/40 cursor-pointer transition-colors mt-2 text-[#F87171]"
+              onClick={() => {
+                onClose();
+                onLogout();
+              }}
+            >
+              <div className="flex items-center gap-3">
+                <i className="fas fa-sign-out-alt text-lg w-6 text-center"></i>
+                <span className="font-medium text-[20px]" style={{ fontSize: '20px' }}>Log Out</span>
+              </div>
             </div>
-          </div>
+          )}
         </div>
       </div>
     </div>
@@ -461,57 +472,28 @@ export const Header: React.FC<HeaderProps> = ({
       ? unreadNotifications
       : notifications.filter((n) => !n.is_read).length;
 
+  // Notifications polling is managed centrally by App.tsx (90s foreground-only + instant on open)
+  // Shared foreground-only presence heartbeat: 75s interval with 60s minimum guard, 0 in background.
   useEffect(() => {
-    if (!currentUser || !setNotifications) return;
-
-    const fetchNotifications = async () => {
-      try {
-        const res = await fetch('/api/notifications', {
-          headers: {
-            'x-user-id': String(currentUser.id),
-          },
-        });
-        const data = await res.json();
-        setNotifications(data);
-      } catch (error) {
-        console.error('Failed to fetch notifications:', error);
-      }
-    };
-
-    fetchNotifications();
-    const interval = setInterval(fetchNotifications, 20000);
-
-    return () => clearInterval(interval);
-  }, [currentUser, setNotifications]);
-
-  useEffect(() => {
-    const userId = Number(localStorage.getItem('unera_user_id') || 0);
+    const userId = Number(currentUser?.id || localStorage.getItem('unera_user_id') || 0);
     if (!userId || !currentUser) return;
 
-    const heartbeat = () => sendHeartbeat(userId);
-
-    heartbeat();
-
-    presenceTimer.current = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        heartbeat();
+    const stopHeartbeat = createForegroundPoller(
+      () => sendThrottledHeartbeat(userId),
+      () => PRESENCE_HEARTBEAT_INTERVAL_MS,
+      {
+        minGapMs: PRESENCE_HEARTBEAT_MIN_GUARD_MS,
+        runImmediately: true,
+        runOnResume: true,
       }
-    }, 15000);
-
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        heartbeat();
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibility);
+    );
 
     return () => {
+      stopHeartbeat();
       if (presenceTimer.current) {
         clearInterval(presenceTimer.current);
         presenceTimer.current = null;
       }
-      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [currentUser]);
 

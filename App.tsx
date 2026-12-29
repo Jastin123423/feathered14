@@ -24,6 +24,7 @@ import {
   markVideosAsSeen,
 } from './utils/feedVideoRotation';
 import { compressProfileImage, compressCoverImage } from './utils/imageCompression';
+import { normalizeLinkPreviewObject } from './utils/linkPreview';
 import { AllEvents } from "./components/AllEvents";
 import { useNavigate, useLocation, useParams } from 'react-router-dom';
 import { ImageViewer, ProfessionalLoader } from './components/Common';
@@ -68,6 +69,32 @@ import { buildImageUploadBundle } from './utils/imageCompression';
 import { generateVideoThumbnail } from './utils/videoThumbnail';
 import { compressVideoDual, CompressedVideoResult } from './utils/videoCompressor';
 import { resolveApiUrl } from './utils/api';
+import {
+  FEED_TTL,
+  fetchCachedFeed,
+  getCachedFeedSync,
+  getCachedFeed,
+  markFeedDirty,
+  markFeedsDirtyByPrefix,
+  addDeletedPostTombstone,
+  setLocalPostOverride,
+  applyPostOverrides,
+  setLocalEventOverride,
+  applyEventOverrides,
+  clearUserScopedFeedCaches,
+  isFeedFreshSync,
+} from './utils/feedDiskCache';
+import {
+  SMART_NAV_TTL,
+  smartNavCache,
+  saveScrollPosition,
+  restoreScrollPosition,
+  clearAllSmartCaches,
+} from './utils/smartCaches';
+import {
+  createForegroundPoller,
+  resetHeartbeatGuard,
+} from './utils/foregroundPoller';
 import {
   PostUploadProgressBanner,
   PostUploadBottomPill,
@@ -1007,7 +1034,35 @@ const normalizePost = (p: any): PostType => {
     typeof p?.mediaTypes === "string" ? (() => { try { return JSON.parse(p.mediaTypes); } catch { return []; } })() :
     [];
 
-  const rawMediaMeta = Array.isArray(p?.media) ? p.media : (Array.isArray(p?.media_meta) ? p.media_meta : []);
+  const parsedMediaMetaAll = (() => {
+    if (Array.isArray(p?.media_meta)) return p.media_meta;
+    if (typeof p?.media_meta === 'string' && p.media_meta.trim().startsWith('[')) {
+      try {
+        const parsed = JSON.parse(p.media_meta);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  })();
+
+  const linkPreviewFromMeta = (() => {
+    const entry = parsedMediaMetaAll.find(
+      (m: any) => m && typeof m === 'object' && m.type === 'link_preview'
+    );
+    return entry ? normalizeLinkPreviewObject(entry.link_preview || entry.data) : null;
+  })();
+
+  const resolvedLinkPreview =
+    normalizeLinkPreviewObject(p?.link_preview ?? p?.linkPreview) ||
+    linkPreviewFromMeta ||
+    null;
+
+  const rawMediaMetaSource = Array.isArray(p?.media) ? p.media : parsedMediaMetaAll;
+  const rawMediaMeta = rawMediaMetaSource.filter(
+    (m: any) => m && m?.type !== 'background' && m?.type !== 'link_preview'
+  );
   const videoFromMedia = rawMediaMeta.find((m: any) => m?.type === 'video')?.feed || rawMediaMeta.find((m: any) => m?.type === 'video')?.url;
   const videoUrl = p?.video_url ?? p?.videoUrl ?? p?.video ?? videoFromMedia ?? null;
   const feedUrl = p?.feed_url ?? p?.feedUrl ?? null;
@@ -1114,8 +1169,8 @@ const normalizePost = (p: any): PostType => {
       (typeof p?.color === 'string' && p.color.trim()) ||
       (typeof p?.meta?.background === 'string' && p.meta.background.trim()) ||
       (typeof p?.meta?.colours === 'string' && p.meta.colours.trim()) ||
-      (rawMediaMeta.find((m: any) => m?.type === 'background' || m?.background || m?.colours)?.colours) ||
-      (rawMediaMeta.find((m: any) => m?.type === 'background' || m?.background || m?.colours)?.background) ||
+      (parsedMediaMetaAll.find((m: any) => m?.type === 'background' || m?.background || m?.colours)?.colours) ||
+      (parsedMediaMetaAll.find((m: any) => m?.type === 'background' || m?.background || m?.colours)?.background) ||
       null;
 
     return {
@@ -1127,6 +1182,7 @@ const normalizePost = (p: any): PostType => {
       background: resolvedBackground,
       colours: resolvedBackground,
       background_style: resolvedBackground || '',
+      link_preview: resolvedLinkPreview,
       author_name: p?.author_name || p?.author_full_name || p?.author?.name || p?.user?.name || '',
       author_username: p?.author_username || p?.author?.username || p?.user?.username || '',
       author_image: p?.author_image || p?.author?.profile_image_url || p?.user?.profile_image_url || '',
@@ -2856,8 +2912,18 @@ const [showStoryComments, setShowStoryComments] = useState(false);
   const [isChatsListOpen, setIsChatsListOpen] = useState(false);
   const [incomingCall, setIncomingCall] = useState<any>(null);
   const [pendingReelFile, setPendingReelFile] = useState<File | null>(null);
+  const [pendingFreshPosts, setPendingFreshPosts] = useState<any[]>([]);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const reelVideoInputRef = useRef<HTMLInputElement>(null);
+  const viewRef = useRef<View>('home');
+  const isChatOpenRef = useRef<boolean>(false);
+  const isChatsListOpenRef = useRef<boolean>(false);
+  const incomingCallRef = useRef<any>(null);
+
+  useEffect(() => { viewRef.current = view; }, [view]);
+  useEffect(() => { isChatOpenRef.current = isChatOpen; }, [isChatOpen]);
+  useEffect(() => { isChatsListOpenRef.current = isChatsListOpen; }, [isChatsListOpen]);
+  useEffect(() => { incomingCallRef.current = incomingCall; }, [incomingCall]);
 
   // ===== NOTIFICATION & AD STATES =====
   const [notifications, setNotifications] = useState<any[]>([]);
@@ -3730,6 +3796,7 @@ const mixedFeedItems = useMemo(() => {
   const [activeEventId, setActiveEventId] = useState<number | null>(null);
   const [activePostId, setActivePostId] = useState<number | null>(null);
   const [activeGroupId, setActiveGroupId] = useState<number | null>(null);
+  const [activeGroupPostId, setActiveGroupPostId] = useState<number | null>(null);
 
   const [showCreatePostModal, setShowCreatePostModal] = useState(false);
   const [postUploadState, setPostUploadState] = useState<PostUploadState | null>(null);
@@ -4450,7 +4517,8 @@ const handleMusicShareComplete = useCallback((destination: string, data?: any, t
   }
 }, []);
 
-  // Incoming call polling effect
+  // Adaptive foreground-only incoming call polling:
+  // 1.5s while actively ringing, 5s on Messages/Chat view, 20s idle in foreground, 0 in background.
   useEffect(() => {
     if (!currentUser?.id) return;
 
@@ -4459,25 +4527,32 @@ const handleMusicShareComplete = useCallback((destination: string, data?: any, t
       audioRef.current.loop = true;
     }
 
-    const interval = setInterval(async () => {
-      try {
-        const res = await apiFetch(`/api/calls/incoming?user_id=${currentUser.id}`);
-        const call = res?.call;
+    const stopPolling = createForegroundPoller(
+      async () => {
+        try {
+          const res = await apiFetch(`/api/calls/incoming?user_id=${currentUser.id}`);
+          const call = res?.call;
 
-        if (call?.id && call?.status === "ringing") {
-          setIncomingCall(call);
-          
-          if (audioRef.current) {
-            audioRef.current.play().catch(e => console.log('Ringtone play failed:', e));
+          if (call?.id && call?.status === "ringing") {
+            setIncomingCall(call);
+            if (audioRef.current) {
+              audioRef.current.play().catch(e => console.log('Ringtone play failed:', e));
+            }
           }
+        } catch (error) {
+          console.debug('Call polling error:', error);
         }
-      } catch (error) {
-        console.debug('Call polling error:', error);
-      }
-    }, 2000);
+      },
+      () => {
+        if (incomingCallRef.current?.status === 'ringing') return 1500;
+        if (isChatOpenRef.current || isChatsListOpenRef.current) return 5000;
+        return 20000;
+      },
+      { minGapMs: 1200, runImmediately: false, runOnResume: true }
+    );
 
     return () => {
-      clearInterval(interval);
+      stopPolling();
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current.currentTime = 0;
@@ -4485,20 +4560,31 @@ const handleMusicShareComplete = useCallback((destination: string, data?: any, t
     };
   }, [currentUser]);
 
-  // Fetch notifications
-  const fetchNotifications = useCallback(async () => {
+  // Fetch notifications with 60s SmartNavCache SWR (forced when bell is opened)
+  const fetchNotifications = useCallback(async (force = false) => {
     if (!currentUser) return;
 
     try {
-      const data = await apiFetch("/api/notifications", {
-        headers: {
-          "x-user-id": String(currentUser.id)
+      const list = await smartNavCache.fetchSWR<any[]>(
+        `notifications:${currentUser.id}`,
+        SMART_NAV_TTL.NOTIFICATIONS,
+        async () => {
+          const data = await apiFetch("/api/notifications", {
+            headers: {
+              "x-user-id": String(currentUser.id)
+            }
+          }).catch(() => []);
+          return Array.isArray(data) ? data : (data?.notifications ?? []);
+        },
+        {
+          force,
+          onRevalidated: (fresh) => setNotifications(Array.isArray(fresh) ? fresh : []),
         }
-      }).catch(() => []);
+      );
 
-      setNotifications(Array.isArray(data) ? data : (data?.notifications ?? []));
+      setNotifications(Array.isArray(list) ? list : []);
     } catch {
-      setNotifications([]);
+      // Keep existing notifications on transient network error
     }
   }, [currentUser]);
 
@@ -4550,15 +4636,17 @@ const handleMusicShareComplete = useCallback((destination: string, data?: any, t
     }
   };
 
-  // Auto refresh notifications
+  // Foreground-only notifications polling (90s interval, zero polling in background)
   useEffect(() => {
     if (!currentUser) return;
 
-    fetchNotifications();
+    const stopPolling = createForegroundPoller(
+      () => fetchNotifications(true),
+      () => 90_000,
+      { minGapMs: 30_000, runImmediately: true, runOnResume: true }
+    );
 
-    const interval = setInterval(fetchNotifications, 20000);
-
-    return () => clearInterval(interval);
+    return () => stopPolling();
   }, [currentUser, fetchNotifications]);
 
   // Fetch ads
@@ -4934,22 +5022,42 @@ const loadMoreFeed = useCallback(async () => {
     }
   }, []);
 
-  const fetchStories = useCallback(async () => {
+  const fetchStories = useCallback(async (forceRefresh = false) => {
     if (storiesInFlightRef.current) return;
     storiesInFlightRef.current = true;
     
     try {
-      const cached = readStoriesCache();
-      if (cached?.stories?.length) {
-        const cachedList = cached.stories;
-        setStories(prev => (prev.length ? prev : cachedList.map(s => normalizeStory(s))));
+      const viewerId = currentUser?.id || 0;
+      const streamKey = `stories:${viewerId}`;
+
+      // Instant frame-1 hydration from disk/RAM cache before network
+      const syncCached = getCachedFeedSync<any[]>(streamKey);
+      if (syncCached?.payload?.length) {
+        setStories(prev => (prev.length ? prev : syncCached.payload.map(s => normalizeStory(s))));
+      } else {
+        const legacyCached = readStoriesCache();
+        if (legacyCached?.stories?.length) {
+          setStories(prev => (prev.length ? prev : legacyCached.stories.map(s => normalizeStory(s))));
+        }
       }
 
-      const viewerId = currentUser?.id || 0;
-      const data = await apiFetch(`/api/stories?viewerId=${viewerId}`).catch(() => ({ stories: [] }));
-      const storiesList = safeArray(data?.stories ?? data);
-      
-      writeStoriesCache(storiesList);
+      const result = await fetchCachedFeed<any[]>({
+        streamKey,
+        url: resolveApiUrl(`/api/stories?viewerId=${viewerId}`),
+        ttlMs: FEED_TTL.STORIES,
+        forceRefresh,
+        extractData: (d) => safeArray(d?.stories ?? d),
+      });
+
+      const storiesList = safeArray(result.data);
+      if (storiesList.length > 0 && !result.skippedNetwork && !result.notModified) {
+        writeStoriesCache(storiesList);
+      }
+      // If 304 Not Modified or fresh TTL cache and state is already populated, skip re-normalizing
+      if ((result.skippedNetwork || result.notModified) && storiesList.length > 0) {
+        setStories(prev => (prev.length ? prev : storiesList.map(s => normalizeStory(s))));
+        return;
+      }
       
       const prevUsers = usersRef.current;
 
@@ -5592,14 +5700,15 @@ const createStory = useCallback(async (storyData: Partial<Story> & {
     }
   };
 
-// Navigation function with history tracking + React Router
+// Navigation function with history tracking + per-tab scroll position preservation + React Router
 const navigateTo = useCallback((target: View) => {
   setView(prevView => {
     if (prevView === target) return prevView;
-    
+    saveScrollPosition(prevView);
     setNavigationHistory(prev => [...prev, prevView]);
     return target;
   });
+  restoreScrollPosition(target);
   
   // Update URL using React Router
   switch(target) {
@@ -6344,19 +6453,40 @@ const navigateTo = useCallback((target: View) => {
   }, []);
   
 
-  // fetchReels
-  const fetchReels = useCallback(async () => {
+  // fetchReels — reuses cached Home Feed stream when fresh (0 extra /api/posts DB queries!)
+  const fetchReels = useCallback(async (forceRefresh = false) => {
     if (reelsInFlightRef.current) return;
     reelsInFlightRef.current = true;
     const requestId = ++reelsRequestIdRef.current;
     
     try {
-      const [data, postsData] = await Promise.all([
-        apiFetch('/api/reels').catch(() => []),
-        apiFetch('/api/posts').catch(() => []),
-      ]);
-      const reelsList = safeArray(data?.reels ?? data);
-      const postsList = safeArray(postsData?.posts ?? postsData);
+      const homeKey = currentUser?.id ? `home_feed:${currentUser.id}` : 'guest_feed';
+      const cachedHome = getCachedFeedSync<any[]>(homeKey);
+      const homeIsFresh = isFeedFreshSync(homeKey, FEED_TTL.HOME) && Array.isArray(cachedHome?.payload);
+
+      const reelsResult = await fetchCachedFeed<any[]>({
+        streamKey: 'reels:all',
+        url: resolveApiUrl('/api/reels'),
+        ttlMs: FEED_TTL.HOME,
+        forceRefresh,
+        extractData: (d) => safeArray(d?.reels ?? d),
+      });
+
+      const reelsList = safeArray(reelsResult.data);
+      let postsList: any[] = [];
+      if (homeIsFresh && cachedHome?.payload?.length) {
+        // Reuse already-cached Home Feed stream -> 0 extra DB hits
+        postsList = cachedHome.payload;
+      } else {
+        const guestPostsResult = await fetchCachedFeed<any[]>({
+          streamKey: 'guest_feed',
+          url: resolveApiUrl('/api/posts'),
+          ttlMs: FEED_TTL.HOME,
+          forceRefresh,
+          extractData: (d) => safeArray(d?.posts ?? d),
+        });
+        postsList = safeArray(guestPostsResult.data);
+      }
       
       const normalizedReels = reelsList.map((reel: any) => {
         const normalized = normalizeReel(reel);
@@ -7111,20 +7241,93 @@ const createReel = useCallback(async (
     setShowCreateReelModal(true);
   }, []);
 
+  const applyPendingFreshPosts = useCallback(() => {
+    setPendingFreshPosts((pending) => {
+      if (!pending.length) return pending;
+      setPosts((prev) => {
+        const merged = applyPostOverrides(mergeFeed(prev, pending));
+        lastGoodPostsRef.current = merged;
+        stableFeedRef.current = merged;
+        return merged;
+      });
+      return [];
+    });
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, []);
+
   const fetchPostsForHome = useCallback(
-    async (viewer: User | null) => {
+    async (viewer: User | null, options?: { forceRefresh?: boolean; isBackground?: boolean }) => {
       if (postsInFlightRef.current) return;
       postsInFlightRef.current = true;
-      
-      setIsFeedRefreshing(true);
+
+      const forceRefresh = Boolean(options?.forceRefresh);
+      const isBackground = Boolean(options?.isBackground);
+      if (!isBackground) setIsFeedRefreshing(true);
+
+      const applyFeedWithZeroJolt = (orderedRaw: any[]) => {
+        const ordered = applyPostOverrides(orderedRaw);
+        const scrolledDown = typeof window !== 'undefined' && window.scrollY >= 600;
+
+        setPosts((prev) => {
+          const prevList = safeArray(prev);
+          if (scrolledDown && prevList.length > 0 && !forceRefresh) {
+            const existingKeys = new Set(prevList.map((p: any) => getFeedKey(p)));
+            const incomingByKey = new Map<string, any>();
+            ordered.forEach((p: any) => incomingByKey.set(getFeedKey(p), p));
+
+            // 1. Update existing items in place without shifting viewport
+            const updatedInPlace = applyPostOverrides(
+              prevList.map((p: any) => {
+                const fresh = incomingByKey.get(getFeedKey(p));
+                return fresh ? { ...p, ...fresh } : p;
+              })
+            );
+
+            // 2. Buffer genuinely new posts for the floating "New posts" pill
+            const brandNew = ordered.filter((p: any) => !existingKeys.has(getFeedKey(p)));
+            if (brandNew.length > 0) {
+              setPendingFreshPosts((cur) => {
+                const curKeys = new Set(cur.map((x: any) => getFeedKey(x)));
+                const uniqueNew = brandNew.filter((x: any) => !curKeys.has(getFeedKey(x)));
+                return uniqueNew.length > 0 ? [...uniqueNew, ...cur] : cur;
+              });
+            }
+
+            lastGoodPostsRef.current = updatedInPlace;
+            stableFeedRef.current = updatedInPlace;
+            return updatedInPlace;
+          }
+
+          const next = applyPostOverrides(mergeFeed(prevList, ordered));
+          lastGoodPostsRef.current = next;
+          stableFeedRef.current = next;
+          return next;
+        });
+      };
 
       try {
         const seed = getOrCreateSessionSeed(viewer?.id ?? null);
         const seen = getSeenSet();
 
         if (viewer?.id) {
-          const data = await apiFetch(`/api/feeds?userId=${viewer.id}&limit=50`);
-          const rows = safeArray<any>(data?.feed);
+          const streamKey = `home_feed:${viewer.id}`;
+          const result = await fetchCachedFeed<any[]>({
+            streamKey,
+            url: resolveApiUrl(`/api/feeds?userId=${viewer.id}&limit=50`),
+            ttlMs: FEED_TTL.HOME,
+            forceRefresh,
+            extractData: (d) => safeArray<any>(d?.feed),
+          });
+
+          const rows = safeArray<any>(result.data);
+
+          // If HTTP 304 or fresh TTL cache and we already have posts rendered, skip redundant state churn
+          if ((result.notModified || result.skippedNetwork) && lastGoodPostsRef.current.length > 0) {
+            if (!feedHydrated) setFeedHydrated(true);
+            return;
+          }
 
           if (rows.length > 0) {
             setUsers((prev) => {
@@ -7147,7 +7350,6 @@ const createReel = useCallback(async (
             });
 
             const normalized = rows.map(normalizeFeedRowToPost);
-
             const unseen = normalized.filter((p: any) => !seen.has(Number(p.id)));
             const seenOnes = normalized.filter((p: any) => seen.has(Number(p.id)));
 
@@ -7157,13 +7359,7 @@ const createReel = useCallback(async (
             );
 
             pushSeenIds(ordered.slice(0, 40).map((p: any) => Number(p.id)));
-
-            setPosts((prev) => {
-              const next = mergeFeed(prev, ordered);
-              lastGoodPostsRef.current = next;
-              stableFeedRef.current = next;
-              return next;
-            });
+            applyFeedWithZeroJolt(ordered);
 
             if (!feedHydrated) setFeedHydrated(true);
 
@@ -7176,8 +7372,20 @@ const createReel = useCallback(async (
           }
         }
 
-        const p = await apiFetch('/api/posts');
-        const normalized = safeArray(p?.posts ?? p).map(normalizePost);
+        const guestResult = await fetchCachedFeed<any[]>({
+          streamKey: 'guest_feed',
+          url: resolveApiUrl('/api/posts'),
+          ttlMs: FEED_TTL.HOME,
+          forceRefresh,
+          extractData: (d) => safeArray(d?.posts ?? d),
+        });
+
+        if ((guestResult.notModified || guestResult.skippedNetwork) && lastGoodPostsRef.current.length > 0) {
+          if (!feedHydrated) setFeedHydrated(true);
+          return;
+        }
+
+        const normalized = safeArray(guestResult.data).map(normalizePost);
 
         if (normalized.length) {
           const unseen = normalized.filter((x: any) => !seen.has(Number(x.id)));
@@ -7189,15 +7397,9 @@ const createReel = useCallback(async (
           );
 
           pushSeenIds(ordered.slice(0, 40).map((x: any) => Number(x.id)));
-
-          setPosts((prev) => {
-            const next = mergeFeed(prev, ordered);
-            stableFeedRef.current = next;
-            lastGoodPostsRef.current = next;
-            return next;
-          });
+          applyFeedWithZeroJolt(ordered);
         } else if (lastGoodPostsRef.current.length) {
-          setPosts(lastGoodPostsRef.current);
+          setPosts(applyPostOverrides(lastGoodPostsRef.current));
         }
 
         if (!feedHydrated) setFeedHydrated(true);
@@ -7207,7 +7409,7 @@ const createReel = useCallback(async (
           if (found) setCommentPostSnapshot(found);
         }
       } catch {
-        if (lastGoodPostsRef.current.length) setPosts(lastGoodPostsRef.current);
+        if (lastGoodPostsRef.current.length) setPosts(applyPostOverrides(lastGoodPostsRef.current));
         if (!feedHydrated) setFeedHydrated(true);
       } finally {
         setIsFeedRefreshing(false);
@@ -7217,13 +7419,28 @@ const createReel = useCallback(async (
     [activeCommentsIdentity, feedHydrated]
   );
 
-  const fetchProfilePosts = useCallback(async (profileUserId: number) => {
+  const fetchProfilePosts = useCallback(async (profileUserId: number, forceRefresh = false) => {
     try {
       const viewerId = currentUser?.id ? Number(currentUser.id) : 0;
-      const data = await apiFetch(`/api/posts/by-user?userId=${profileUserId}&viewerId=${viewerId}&limit=50`);
-      
-      const list = safeArray<any>((data as any)?.posts ?? (data as any)?.results ?? data);
-      const normalized = list.map(normalizePost);
+      const streamKey = `profile_posts:${profileUserId}:${viewerId}`;
+
+      // Instant frame-1 hydration from disk/RAM cache for revisited profiles
+      const syncCached = getCachedFeedSync<any[]>(streamKey);
+      if (syncCached?.payload?.length && !forceRefresh) {
+        const instantList = applyPostOverrides(syncCached.payload.map(normalizePost));
+        setProfilePosts(instantList);
+      }
+
+      const result = await fetchCachedFeed<any[]>({
+        streamKey,
+        url: resolveApiUrl(`/api/posts/by-user?userId=${profileUserId}&viewerId=${viewerId}&limit=50`),
+        ttlMs: FEED_TTL.PROFILE,
+        forceRefresh,
+        extractData: (d) => safeArray<any>((d as any)?.posts ?? (d as any)?.results ?? d),
+      });
+
+      const list = safeArray<any>(result.data);
+      const normalized = applyPostOverrides(list.map(normalizePost));
 
       normalized.sort((a: any, b: any) => String(b.created_at).localeCompare(String(a.created_at)));
 
@@ -7306,17 +7523,23 @@ const createReel = useCallback(async (
   }, [currentUser, fetchPostsForHome, fetchReels]);
   triggerSilentRefreshRef.current = scheduleSilentRefresh;
 
-  // Event Functions
-  const fetchEvents = useCallback(async (): Promise<Event[]> => {
+  // Event Functions (Cache-First 4-min TTL + HTTP 304 + Optimistic RSVP Overrides)
+  const fetchEvents = useCallback(async (forceRefresh = false): Promise<Event[]> => {
     try {
-      const data = await apiFetch('/api/events').catch(() => null);
-      const list = safeArray(data?.events ?? data);
+      const result = await fetchCachedFeed<any[]>({
+        streamKey: 'events:all',
+        url: resolveApiUrl('/api/events'),
+        ttlMs: FEED_TTL.EVENTS,
+        forceRefresh,
+        extractData: (d) => safeArray(d?.events ?? d),
+      });
+      const list = safeArray(result.data);
       if (!list.length && INITIAL_EVENTS.length) {
-        return INITIAL_EVENTS.map(normalizeEvent);
+        return applyEventOverrides(INITIAL_EVENTS.map(normalizeEvent));
       }
-      return list.map(normalizeEvent);
+      return applyEventOverrides(list.map(normalizeEvent));
     } catch {
-      return INITIAL_EVENTS.map(normalizeEvent);
+      return applyEventOverrides(INITIAL_EVENTS.map(normalizeEvent));
     }
   }, []);
 
@@ -7328,6 +7551,9 @@ const createReel = useCallback(async (
       const meId = Number(currentUser.id);
       const id = Number(eventId);
       if (!id) return;
+
+      let nextAttendees: number[] = [];
+      let nextInterested: number[] = [];
 
       setEvents(prev =>
         safeArray(prev).map(ev => {
@@ -7348,14 +7574,21 @@ const createReel = useCallback(async (
             interested.delete(meId);
           }
 
+          nextAttendees = Array.from(attendees);
+          nextInterested = Array.from(interested);
+
           return {
             ...e,
-            attendees: Array.from(attendees),
-            interestedIds: Array.from(interested),
+            attendees: nextAttendees,
+            interestedIds: nextInterested,
             user_rsvp_status: status === "not_going" ? "" : status,
           };
         })
       );
+
+      // Persist 15-min optimistic override and surgically mark only events dirty
+      setLocalEventOverride(id, { attendees: nextAttendees, interested_ids: nextInterested });
+      void markFeedDirty('events:all');
 
       try {
         const foundEvent = safeArray(events).find((ev: any) => Number(ev?.id) === id);
@@ -7632,39 +7865,50 @@ const refreshGroupMembers = useCallback(async (groupId: number) => {
 
   //===fetch otherdata ===
 
-const fetchOtherData = useCallback(async () => {
+const fetchOtherData = useCallback(async (forceRefresh = false) => {
   if (otherDataInFlightRef.current) return;
   otherDataInFlightRef.current = true;
 
   try {
-    const [pr, b, c] = await Promise.all([
-      apiFetch('/api/products').catch(() => []),
+    // MarketPoint 304 short-circuit: check /api/products with conditional ETag first (4-min TTL)
+    const productsResult = await fetchCachedFeed<any[]>({
+      streamKey: 'products:all',
+      url: resolveApiUrl('/api/products'),
+      ttlMs: FEED_TTL.PRODUCTS,
+      forceRefresh,
+      extractData: (prRaw) =>
+        Array.isArray(prRaw) ? prRaw :
+        Array.isArray((prRaw as any)?.products) ? (prRaw as any).products :
+        Array.isArray((prRaw as any)?.data) ? (prRaw as any).data :
+        Array.isArray((prRaw as any)?.results) ? (prRaw as any).results :
+        Array.isArray((prRaw as any)?.items) ? (prRaw as any).items :
+        [],
+    });
+
+    const prList = safeArray(productsResult.data);
+    if (prList.length > 0) {
+      setProducts(prList.map(normalizeProduct));
+    }
+
+    // Only refresh sponsored overlay when products actually changed (skip on 304 / fresh cache)
+    const shouldFetchSponsoredOverlay = !productsResult.notModified && !productsResult.skippedNetwork;
+
+    const [b, c, eventsData] = await Promise.all([
       apiFetch('/api/brands').catch(() => []),
       apiFetch('/api/chats').catch(() => []),
+      fetchEvents(forceRefresh).catch(() => []),
+      shouldFetchSponsoredOverlay ? fetchAds().catch(() => {}) : Promise.resolve(),
     ]);
 
-    const prRaw = pr;
-    const prList =
-      Array.isArray(prRaw) ? prRaw :
-      Array.isArray((prRaw as any)?.products) ? (prRaw as any).products :
-      Array.isArray((prRaw as any)?.data) ? (prRaw as any).data :
-      Array.isArray((prRaw as any)?.results) ? (prRaw as any).results :
-      Array.isArray((prRaw as any)?.items) ? (prRaw as any).items :
-      [];
-
-    setProducts(prList.map(normalizeProduct));
     setBrands(safeArray(b));
-
-    const eventsData = await fetchEvents().catch(() => []);
     setEvents(eventsData);
-
     setChats(safeArray(c));
   } catch (error) {
     console.error('Failed to fetch other data:', error);
   } finally {
     otherDataInFlightRef.current = false;
   }
-}, [fetchEvents]);
+}, [fetchEvents, fetchAds]);
 
               
             
@@ -8865,7 +9109,7 @@ const declineGroupInvite = useCallback(async (inviteId: number, groupId?: number
             // Fetch fresh profile from API to ensure role (admin/moderator) is up-to-date
             apiFetch(`/api/users?id=${normalized.id}`)
               .then((fresh) => {
-                if (fresh && fresh.id && mounted) {
+                if (fresh && fresh.id && mounted && localStorage.getItem(LS_USER_KEY)) {
                   const updated = normalizeUser({ ...normalized, ...fresh });
                   setCurrentUser(updated);
                   localStorage.setItem(LS_USER_KEY, JSON.stringify(updated));
@@ -8876,6 +9120,63 @@ const declineGroupInvite = useCallback(async (inviteId: number, groupId?: number
         }
       } catch {
       }
+
+      if (!mounted) return;
+
+      // ============================================================
+      // COLD-START INSTANT HYDRATION (0 KB network, 0 DB queries)
+      // Hydrate Home/Guest Feed, Stories, Events, MarketPoint on frame 1
+      // ============================================================
+      try {
+        const homeKey = viewer?.id ? `home_feed:${viewer.id}` : 'guest_feed';
+        const storyKey = `stories:${viewer?.id || 0}`;
+
+        // 1. Synchronous snapshot hydration for immediate frame-1 paint
+        const snapFeed = getCachedFeedSync<any[]>(homeKey);
+        if (snapFeed?.payload?.length) {
+          const normalized = applyPostOverrides(
+            viewer?.id
+              ? snapFeed.payload.map(normalizeFeedRowToPost)
+              : snapFeed.payload.map(normalizePost)
+          );
+          if (normalized.length) {
+            setPosts(normalized);
+            lastGoodPostsRef.current = normalized;
+            stableFeedRef.current = normalized;
+            setFeedHydrated(true);
+          }
+        }
+        const snapStories = getCachedFeedSync<any[]>(storyKey);
+        if (snapStories?.payload?.length) {
+          setStories(snapStories.payload.map((s) => normalizeStory(s)));
+        }
+        const snapEvents = getCachedFeedSync<any[]>('events:all');
+        if (snapEvents?.payload?.length) {
+          setEvents(applyEventOverrides(snapEvents.payload.map(normalizeEvent)));
+        }
+        const snapProducts = getCachedFeedSync<any[]>('products:all');
+        if (snapProducts?.payload?.length) {
+          setProducts(snapProducts.payload.map(normalizeProduct));
+        }
+
+        // 2. Async full IndexedDB hydration (if localStorage snapshot missed)
+        if (!snapFeed?.payload?.length) {
+          const idbFeed = await getCachedFeed<any[]>(homeKey);
+          if (mounted && idbFeed?.payload?.length) {
+            const normalized = applyPostOverrides(
+              viewer?.id
+                ? idbFeed.payload.map(normalizeFeedRowToPost)
+                : idbFeed.payload.map(normalizePost)
+            );
+            if (normalized.length) {
+              setPosts(normalized);
+              lastGoodPostsRef.current = normalized;
+              stableFeedRef.current = normalized;
+              setFeedHydrated(true);
+            }
+          }
+        }
+      } catch {}
 
       if (!mounted) return;
       
@@ -8899,7 +9200,7 @@ const declineGroupInvite = useCallback(async (inviteId: number, groupId?: number
     };
   }, []);
 
-  // Feed session management
+  // Feed session management (returns after away threshold trigger conditional ETag check)
   useEffect(() => {
     const markActive = () => {
       try {
@@ -8920,8 +9221,7 @@ const declineGroupInvite = useCallback(async (inviteId: number, groupId?: number
         try {
           sessionStorage.removeItem(FEED_SESSION_KEY);
         } catch {}
-        fetchPostsForHome(currentUser).catch(() => {});
-        fetchReels().catch(() => {});
+        fetchPostsForHome(currentUser, { isBackground: true }).catch(() => {});
       }
     };
 
@@ -8935,29 +9235,23 @@ const declineGroupInvite = useCallback(async (inviteId: number, groupId?: number
       events.forEach((e) => window.removeEventListener(e, markActive as any));
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [currentUser, fetchPostsForHome, fetchReels]);
+  }, [currentUser, fetchPostsForHome]);
 
-  // Background refresh
+  // Foreground-only 4-minute (240s) conditional ETag background feed refresh (0 polling in background)
   useEffect(() => {
     if (activeCommentsIdentity != null) return;
-    if (document.visibilityState !== 'visible') return;
 
-    let stopped = false;
+    const stopPolling = createForegroundPoller(
+      async () => {
+        if (activeCommentsIdentity != null) return;
+        await fetchPostsForHome(currentUser, { isBackground: true }).catch(() => {});
+      },
+      () => FEED_TTL.HOME,
+      { minGapMs: 60_000, runImmediately: false, runOnResume: false }
+    );
 
-    const tick = async () => {
-      if (stopped) return;
-      if (document.visibilityState !== 'visible') return;
-      if (activeCommentsIdentity != null) return;
-      await fetchPostsForHome(currentUser).catch(() => {});
-      await fetchReels().catch(() => {});
-    };
-
-    const t = setInterval(tick, 30000);
-    return () => {
-      stopped = true;
-      clearInterval(t);
-    };
-  }, [currentUser, fetchPostsForHome, fetchReels, activeCommentsIdentity]);
+    return () => stopPolling();
+  }, [currentUser, fetchPostsForHome, activeCommentsIdentity]);
     
     useEffect(() => {
   fetchGroupsForViewer();
@@ -9639,16 +9933,38 @@ useEffect(() => {
 
 
   const handleLogout = () => {
-    localStorage.removeItem(LS_USER_KEY);
-    localStorage.removeItem(STORY_SEEN_KEY);
-    localStorage.removeItem(STORIES_CACHE_KEY);
-    localStorage.removeItem(PYMK_HIDDEN_KEY);
-    localStorage.removeItem(GROUPS_YOU_MAY_JOIN_HIDDEN_KEY);
-    Object.keys(localStorage).forEach(key => {
-      if (key.startsWith(STORY_VIEWERS_CACHE_KEY)) {
+    const authStorageKeys = [
+      LS_USER_KEY,
+      'token',
+      'feathered_token',
+      'unera_token',
+      'user',
+      'feathered_user',
+      'unera_user',
+      'social_platform_current_user',
+      'user_id',
+      'feathered_user_id',
+      'unera_user_id',
+      'unera_liked_tracks',
+      'unera_my_total_plays',
+      STORY_SEEN_KEY,
+      STORIES_CACHE_KEY,
+      PYMK_HIDDEN_KEY,
+      GROUPS_YOU_MAY_JOIN_HIDDEN_KEY,
+    ];
+    authStorageKeys.forEach((key) => {
+      try {
         localStorage.removeItem(key);
-      }
+      } catch {}
     });
+
+    try {
+      Object.keys(localStorage).forEach((key) => {
+        if (key.startsWith(STORY_VIEWERS_CACHE_KEY)) {
+          localStorage.removeItem(key);
+        }
+      });
+    } catch {}
 
     try {
       sessionStorage.removeItem(FEED_SESSION_KEY);
@@ -9657,6 +9973,16 @@ useEffect(() => {
     setCurrentUser(null);
     setSelectedUserId(null);
     setProfilePosts([]);
+    setNotifications([]);
+    setAdCampaigns([]);
+    setBadgeCounts({
+      home: 0,
+      music: 0,
+      messages: 0,
+      reels: 0,
+      notifications: 0,
+      marketplace: 0,
+    });
     setReels([]);
     setStories([]);
     setActiveStoryId(null);
@@ -9676,13 +10002,21 @@ useEffect(() => {
     setIsChatOpen(false);
     setIsChatsListOpen(false);
     setIncomingCall(null);
+    setPendingFreshPosts([]);
+
+    // Wipe all user-scoped disk caches, SmartNavCache, comment cache, view tracker, and heartbeat guard
+    void clearUserScopedFeedCaches();
+    clearAllSmartCaches();
+    resetHeartbeatGuard();
     setPeopleYouMayKnow([]);
     setPymkHiddenIds([]);
     setGroupsYouMayJoin([]);
     setGymjHiddenIds([]);
     setSelectedReelId(null);
+    setActiveTab('home');
     setNavigationHistory(['home']);
     setView('home');
+    navigate('/', { replace: true });
     fetchPostsForHome(null).catch(() => {});
     fetchReels().catch(() => {});
   };
@@ -10080,19 +10414,27 @@ const createPost = useCallback(
       colours: meta?.background || metaAny?.colours || undefined,
       background: meta?.background || metaAny?.colours || undefined,
       background_style: meta?.background || metaAny?.colours || undefined,
+      link_preview: meta?.linkPreview || null,
       post_id: data?.post_id ?? data?.id ?? Date.now(),
       created_at: new Date().toISOString(),
     };
 
-    // Safety normalize: force every image full -> feed
+    if (!newPostRaw.link_preview && meta?.linkPreview) {
+      newPostRaw.link_preview = meta.linkPreview;
+    }
+
+    // Safety normalize: force every image full -> feed (skipping non-media meta entries)
     if (Array.isArray((newPostRaw as any).media_meta)) {
-      (newPostRaw as any).media_meta = (newPostRaw as any).media_meta.map((m: any) => ({
-        ...m,
-        thumb: m?.thumb || '',
-        feed: m?.feed || m?.full || m?.thumb || '',
-        full: m?.feed || m?.full || m?.thumb || '',
-        type: m?.type || 'image',
-      }));
+      (newPostRaw as any).media_meta = (newPostRaw as any).media_meta.map((m: any) => {
+        if (m?.type === 'background' || m?.type === 'link_preview') return m;
+        return {
+          ...m,
+          thumb: m?.thumb || '',
+          feed: m?.feed || m?.full || m?.thumb || '',
+          full: m?.feed || m?.full || m?.thumb || '',
+          type: m?.type || 'image',
+        };
+      });
     }
 
     const normalized = normalizePost(newPostRaw);
@@ -10836,11 +11178,13 @@ const createComment = useCallback(async (
   item: any,
   text: string,
   parentCommentId: number | null = null,
-  imageFile?: File | null
+  imageFile?: File | null,
+  preUploadedImageUrl?: string | null
 ) => {
   if (!requireAuth('Commenting')) return null;
   if (!currentUser) return null;
-  if (!text?.trim() && !imageFile) {
+  const trimmedPreUrl = typeof preUploadedImageUrl === 'string' ? preUploadedImageUrl.trim() : '';
+  if (!text?.trim() && !imageFile && !trimmedPreUrl) {
     setLoginError('Comment cannot be empty');
     return null;
   }
@@ -10872,9 +11216,9 @@ const createComment = useCallback(async (
   }
 
   try {
-    let image_url = '';
+    let image_url: string | null = trimmedPreUrl || null;
 
-    if (imageFile) {
+    if (!image_url && imageFile) {
       image_url = await ensureR2Url(
         imageFile,
         'comments',
@@ -10901,7 +11245,7 @@ const createComment = useCallback(async (
           user_id: currentUser.id,
           text: text || '',
           parent_comment_id: parentCommentId ?? null,
-          image_url: image_url || '',
+          image_url: image_url || null,
         };
         break;
       case 'group_post':
@@ -10921,7 +11265,7 @@ const createComment = useCallback(async (
           rating: null,
           text: text || '',
           parent_comment_id: parentCommentId ?? null,
-          image_url: image_url || '',
+          image_url: image_url || null,
         };
         break;
       case 'reel':
@@ -10930,7 +11274,7 @@ const createComment = useCallback(async (
           user_id: currentUser.id,
           text: text || '',
           parent_comment_id: parentCommentId ?? null,
-          image_url: image_url || '',
+          image_url: image_url || null,
         };
         break;
       case 'music':
@@ -10959,7 +11303,7 @@ const createComment = useCallback(async (
           user_id: currentUser.id,
           text: text || '',
           parent_comment_id: parentCommentId ?? null,
-          image_url: image_url || '',
+          image_url: image_url || null,
         };
         break;
       default:
@@ -10968,7 +11312,7 @@ const createComment = useCallback(async (
           user_id: currentUser.id,
           text: text || '',
           parent_comment_id: parentCommentId ?? null,
-          image_url: image_url || '',
+          image_url: image_url || null,
         };
     }
 
@@ -10995,7 +11339,7 @@ const createComment = useCallback(async (
       user_id: currentUser.id,
       parent_comment_id: parentCommentId ?? null,
       text: text || '',
-      image_url: image_url || '',
+      image_url: data?.comment?.image_url ?? image_url ?? null,
       created_at: data?.comment?.created_at ?? new Date().toISOString(),
       user: {
         id: currentUser.id,
@@ -11650,6 +11994,11 @@ const deletePost = useCallback(
 
     const prev = posts;
     const prevProfilePosts = profilePosts;
+
+    // Persist tombstone immediately so deleted post never flashes back from cache
+    addDeletedPostTombstone(postId);
+    void markFeedsDirtyByPrefix('home_feed:');
+    void markFeedsDirtyByPrefix('profile_posts:');
     
     setPosts((p) => {
       const next = safeArray(p).filter((x: any) => Number(x.id) !== Number(postId));
@@ -11668,7 +12017,7 @@ const deletePost = useCallback(
       stableFeedRef.current = prev;
       
       setProfilePosts(prevProfilePosts);
-      if (view === 'profile' && selectedUserId) fetchProfilePosts(Number(selectedUserId)).catch(() => {});
+      if (view === 'profile' && selectedUserId) fetchProfilePosts(Number(selectedUserId), true).catch(() => {});
     }
   },
   [requireAuth, posts, profilePosts, view, selectedUserId, fetchProfilePosts]
@@ -11682,6 +12031,11 @@ const editPost = useCallback(
 
     const prev = posts;
     const prevProfilePosts = profilePosts;
+
+    // Persist 15-min optimistic override + surgical dirty mark
+    setLocalPostOverride(postId, { content: trimmed, caption: trimmed });
+    void markFeedsDirtyByPrefix('home_feed:');
+    void markFeedsDirtyByPrefix('profile_posts:');
     
     setPosts((p) => {
       const next = safeArray(p).map((x: any) =>
@@ -11704,7 +12058,7 @@ const editPost = useCallback(
       stableFeedRef.current = prev;
       
       setProfilePosts(prevProfilePosts);
-      if (view === 'profile' && selectedUserId) fetchProfilePosts(Number(selectedUserId)).catch(() => {});
+      if (view === 'profile' && selectedUserId) fetchProfilePosts(Number(selectedUserId), true).catch(() => {});
     }
   },
   [requireAuth, posts, profilePosts, view, selectedUserId, fetchProfilePosts]
@@ -11750,17 +12104,36 @@ useEffect(() => {
 }, []);
 
 // Add this with your other navigation functions
-const openPost = useCallback((postId: number) => {
-  // Find the post in your posts state
-  const post = posts.find(p => p.id === postId) || profilePosts.find(p => p.id === postId);
-  if (post) {
-    // Open comments sheet for this post
-    handleOpenComments(post);
-  } else {
-    // If post not found, try to fetch it or just navigate home
+const openPost = useCallback(async (postId: number) => {
+  const pid = Number(postId);
+  if (!pid) {
     navigateTo('home');
+    return;
   }
-}, [posts, profilePosts, handleOpenComments, navigateTo]);
+  const existing =
+    posts.find(p => Number(p.id) === pid) ||
+    profilePosts.find(p => Number(p.id) === pid);
+  if (existing) {
+    handleOpenComments(existing);
+    return;
+  }
+  try {
+    const res = await fetch(`/api/posts/${pid}`, {
+      headers: {
+        ...(currentUser?.id ? { 'x-user-id': String(currentUser.id) } : {}),
+      },
+    });
+    const data = await res.json().catch(() => null);
+    const fetched = data?.post || (data?.id ? data : null);
+    if (fetched && Number(fetched.id) === pid) {
+      handleOpenComments(fetched as PostType);
+      return;
+    }
+  } catch (err) {
+    console.error('Failed to load post from notification:', err);
+  }
+  navigateTo('home');
+}, [posts, profilePosts, currentUser?.id, handleOpenComments, navigateTo]);
 
 const openReel = useCallback((reelId: number) => {
   setSelectedReelId(reelId);
@@ -11786,10 +12159,24 @@ const openGroup = useCallback((groupId: string | number) => {
   navigateTo('groups');
 }, [navigateTo]);
 
-const openGroupPost = useCallback((postId: string | number) => {
-  // Navigate to groups and highlight the specific post
+const openGroupPost = useCallback(async (postId: string | number, groupId?: string | number | null) => {
+  const pid = Number(postId);
+  let gid = Number(groupId || 0);
+
+  if (!gid && pid) {
+    try {
+      const res = await fetch(`/api/group-posts?post_id=${pid}&limit=1`);
+      const data = await res.json().catch(() => null);
+      const found = Array.isArray(data?.posts) ? data.posts[0] : null;
+      if (found?.group_id) gid = Number(found.group_id);
+    } catch (err) {
+      console.error('Failed to resolve group for group_post notification:', err);
+    }
+  }
+
+  if (gid) setActiveGroupId(gid);
+  if (pid) setActiveGroupPostId(pid);
   navigateTo('groups');
-  // You can add a selectedPostId state if needed
 }, [navigateTo]);
 
 const openEvent = useCallback((eventId: string | number) => {
@@ -11934,6 +12321,10 @@ const markAllNotificationsAsRead = useCallback(async () => {
     const song = songs.find(s => Number(s.id) === targetId);
     if (song) {
       onPlayTrack(song as any);
+      if (type === "mention" || type === "comment" || type === "discuss" || type === "reply") {
+        setSelectedMusicTrack(song as any);
+        setShowMusicComments(true);
+      }
     } else {
       openProfile(actorId);
     }
@@ -11971,7 +12362,8 @@ const markAllNotificationsAsRead = useCallback(async () => {
   // Handle GROUP POST
   if (targetType === "group_post" && targetId) {
     markAsRead();
-    openGroupPost(targetId);
+    const parentGroupId = Number(notification?.parent_id ?? notification?.group_id ?? 0) || null;
+    openGroupPost(targetId, parentGroupId);
     return;
   }
 
@@ -12105,6 +12497,7 @@ return (
       unreadNotifications={unreadNotifications}
       onNotificationClick={() => {
         navigateTo('notifications');
+        fetchNotifications(true);
         markNotificationsRead();
       }}
       showBackButton={view !== 'home'}
@@ -12298,6 +12691,8 @@ return (
   onLoadMoreFeed={loadMoreFeed}
   hasMoreFeed={hasMoreFeed}
   feedLoadingMore={feedLoadingMore}
+  pendingFreshPostsCount={pendingFreshPosts.length}
+  onApplyPendingFreshPosts={applyPendingFreshPosts}
 />
       </MarketplaceContext.Provider>
     </div>
@@ -12423,6 +12818,8 @@ return (
               onRemoveAdmin={removeAdmin}
               onDeclineGroupInvite={declineGroupInvite}
               initialGroupId={activeGroupId ? String(activeGroupId) : null}
+              initialPostId={activeGroupPostId}
+              onInitialPostConsumed={() => setActiveGroupPostId(null)}
               onApplyToJob={async (postId: number, applicationData?: any) => {
                 console.log('Apply to job:', postId, applicationData);
               }}

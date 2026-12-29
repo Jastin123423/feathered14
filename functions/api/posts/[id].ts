@@ -1,5 +1,10 @@
 // api/post/[id].ts
 import type { PagesFunction } from "@cloudflare/workers-types";
+import {
+  extractLinkPreviewFromRow,
+  isNonMediaMetaItem,
+  sanitizeLinkPreview,
+} from "../../utils/_linkPreviewDb";
 
 type Env = { DB: D1Database };
 
@@ -523,14 +528,22 @@ export const onRequestGet: PagesFunction<Env> = async ({
         : Promise.resolve(null),
     ]);
 
+    const linkPreview = extractLinkPreviewFromRow(post);
+    const sharedLinkPreview = sharedPost ? extractLinkPreviewFromRow(sharedPost) : null;
+
     return json({
       success: true,
       post: {
         ...decoratedPost,
+        link_preview: linkPreview,
         // NEW — null when not set; clients fall back to legacy chain
         animated_background: animatedBackground,
         shared_post: decoratedShared
-          ? { ...decoratedShared, animated_background: sharedAnimatedBackground }
+          ? {
+              ...decoratedShared,
+              link_preview: sharedLinkPreview,
+              animated_background: sharedAnimatedBackground,
+            }
           : null,
       },
     });
@@ -751,8 +764,12 @@ const handleEdit = async (request: Request, env: Env, params: any): Promise<Resp
           return buildImageVariants(url);
         });
 
+        const preservedNonMedia = existingMeta.filter((m: any) => isNonMediaMetaItem(m));
+        const finalSynthMeta =
+          synthMeta.length > 0 ? synthMeta : preservedNonMedia;
+
         updates.push("media_meta = ?");
-        bindings.push(JSON.stringify(synthMeta));
+        bindings.push(JSON.stringify(finalSynthMeta));
       }
 
       if (body.media_url !== undefined) {
@@ -873,6 +890,17 @@ const handleEdit = async (request: Request, env: Env, params: any): Promise<Resp
       }
     }
 
+    // -------- Optional link preview update --------
+    if (body.link_preview !== undefined || body.linkPreview !== undefined) {
+      const rawLp = body.link_preview !== undefined ? body.link_preview : body.linkPreview;
+      const cleanLp = rawLp === null ? null : sanitizeLinkPreview(rawLp);
+      try {
+        await env.DB.prepare(`ALTER TABLE posts ADD COLUMN link_preview TEXT`).run();
+      } catch (_) {}
+      updates.push("link_preview = ?");
+      bindings.push(cleanLp ? JSON.stringify(cleanLp) : null);
+    }
+
     if (!updates.length) {
       return json({ success: false, error: "Nothing to update" }, 400);
     }
@@ -885,17 +913,7 @@ const handleEdit = async (request: Request, env: Env, params: any): Promise<Resp
     await env.DB.prepare(sql).bind(...bindings).run();
 
     const updated = await env.DB
-      .prepare(
-        `SELECT
-           id, user_id, content, media_url, media_type, media_urls, media_types,
-           media_meta, colours, background_color, background_image_url,
-           animated_background_id,
-           visibility, brand_id, is_boosted, views, shares,
-           created_at, updated_at
-         FROM posts
-         WHERE id = ?
-         LIMIT 1`
-      )
+      .prepare(`SELECT * FROM posts WHERE id = ? LIMIT 1`)
       .bind(postId)
       .first<any>();
 
@@ -909,10 +927,12 @@ const handleEdit = async (request: Request, env: Env, params: any): Promise<Resp
         )
       : null;
 
+    const updatedLinkPreview = updated ? extractLinkPreviewFromRow(updated) : null;
+
     return json({
       success: true,
       post: decorated
-        ? { ...decorated, animated_background }
+        ? { ...decorated, link_preview: updatedLinkPreview, animated_background }
         : null,
     });
   } catch (err: any) {

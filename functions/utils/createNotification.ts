@@ -9,7 +9,8 @@ export async function createNotification(
   entity_id: number | string,
   group_key: string,
   message?: string | null,
-  ctx?: ExecutionContext
+  ctx?: ExecutionContext,
+  parent_id?: number | string | null
 ) {
   console.log("🚀 [CREATE_NOTIF] START", { recipient_id, actor_id, type, group_key, message });
 
@@ -30,6 +31,7 @@ export async function createNotification(
     console.log("✅ [CREATE_NOTIF] Passed guards, processing...");
 
     const entityIdValue = entity_id != null ? String(entity_id) : null;
+    const parentIdValue = parent_id != null && String(parent_id).trim() !== "" ? String(parent_id) : null;
     const cleanGroupKey = typeof group_key === "string" ? group_key.trim() : "";
     const cleanMessage = typeof message === "string" && message.trim() ? message.trim() : null;
 
@@ -41,7 +43,7 @@ export async function createNotification(
         type,
         entity_type: entity_type || null,
         entity_id: entityIdValue,
-        parent_id: null,
+        parent_id: parentIdValue,
         group_key: cleanGroupKey || `feathered_${type}`,
         message: cleanMessage,
       });
@@ -62,9 +64,9 @@ export async function createNotification(
     if (!cleanGroupKey) {
       console.log("🚀 [CREATE_NOTIF] Branch: no groupKey - INSERT");
       await env.DB.prepare(`
-        INSERT INTO notifications (recipient_id, actor_id, type, entity_type, entity_id, group_key, message, is_read, actors_count, updated_at)
-        VALUES (?, ?, ?, ?, ?, NULL, ?, 0, 1, CURRENT_TIMESTAMP)
-      `).bind(recipient_id, actor_id, type, entity_type || null, entityIdValue, cleanMessage).run();
+        INSERT INTO notifications (recipient_id, actor_id, type, entity_type, entity_id, parent_id, group_key, message, is_read, actors_count, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 0, 1, CURRENT_TIMESTAMP)
+      `).bind(recipient_id, actor_id, type, entity_type || null, entityIdValue, parentIdValue, cleanMessage).run();
       await queuePush();
       return;
     }
@@ -78,9 +80,9 @@ export async function createNotification(
     if (!existing) {
       console.log("🚀 [CREATE_NOTIF] Branch: no existing group - INSERT");
       await env.DB.prepare(`
-        INSERT INTO notifications (recipient_id, actor_id, type, entity_type, entity_id, group_key, message, is_read, actors_count, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, CURRENT_TIMESTAMP)
-      `).bind(recipient_id, actor_id, type, entity_type || null, entityIdValue, cleanGroupKey, cleanMessage).run();
+        INSERT INTO notifications (recipient_id, actor_id, type, entity_type, entity_id, parent_id, group_key, message, is_read, actors_count, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, CURRENT_TIMESTAMP)
+      `).bind(recipient_id, actor_id, type, entity_type || null, entityIdValue, parentIdValue, cleanGroupKey, cleanMessage).run();
       await queuePush();
       return;
     }
@@ -93,16 +95,16 @@ export async function createNotification(
     if (sameActorRecent) {
       console.log("🚀 [CREATE_NOTIF] Branch: same actor recent - UPDATE");
       await env.DB.prepare(`
-        UPDATE notifications SET actor_id = ?, message = COALESCE(?, message), is_read = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?
-      `).bind(actor_id, cleanMessage, existing.id).run();
+        UPDATE notifications SET actor_id = ?, parent_id = COALESCE(?, parent_id), message = COALESCE(?, message), is_read = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?
+      `).bind(actor_id, parentIdValue, cleanMessage, existing.id).run();
       await queuePush();
       return;
     }
 
     console.log("🚀 [CREATE_NOTIF] Branch: new actor - UPDATE + count");
     await env.DB.prepare(`
-      UPDATE notifications SET actor_id = ?, message = COALESCE(?, message), is_read = 0, actors_count = COALESCE(actors_count, 1) + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?
-    `).bind(actor_id, cleanMessage, existing.id).run();
+      UPDATE notifications SET actor_id = ?, parent_id = COALESCE(?, parent_id), message = COALESCE(?, message), is_read = 0, actors_count = COALESCE(actors_count, 1) + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?
+    `).bind(actor_id, parentIdValue, cleanMessage, existing.id).run();
 
     await queuePush();
     console.log("✅ [CREATE_NOTIF] DONE");

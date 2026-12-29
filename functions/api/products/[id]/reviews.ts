@@ -1,10 +1,13 @@
 import type { PagesFunction } from "@cloudflare/workers-types";
+import { normalizeStoredImageUrl } from "../../../utils/_commentImage";
 
-type Env = { DB: D1Database };
+export { onRequestPost } from "./review";
+
+type Env = { DB: D1Database; R2?: R2Bucket };
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET,PATCH,DELETE,OPTIONS",
+  "Access-Control-Allow-Methods": "GET,POST,PATCH,DELETE,OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, x-user-id",
 };
 
@@ -143,6 +146,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env, params })
       if (!repliesByParent[pid]) repliesByParent[pid] = [];
       repliesByParent[pid].push({
         ...r,
+        image_url: normalizeStoredImageUrl(r.image_url),
         liked_by_me: Boolean(r.liked_by_me),
         is_hidden: !!r.hidden_scope,
         hidden_label:
@@ -156,6 +160,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env, params })
 
     const shaped = topLevel.map((c) => ({
       ...c,
+      image_url: normalizeStoredImageUrl(c.image_url),
       liked_by_me: Boolean(c.liked_by_me),
       is_hidden: !!c.hidden_scope,
       hidden_label:

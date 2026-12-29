@@ -1,14 +1,15 @@
 // functions/api/stories.ts
 import type { PagesFunction } from "@cloudflare/workers-types";
 import { withNewContentId } from "../utils/ids";
+import { jsonWithETag, withCacheCorsHeaders } from "../utils/_httpCache";
 
 type Env = { DB: D1Database };
 
-const cors = {
+const cors = withCacheCorsHeaders({
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization",
-};
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, x-user-id",
+});
 
 export const onRequestOptions: PagesFunction = async () =>
   new Response(null, { status: 204, headers: cors });
@@ -577,7 +578,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
 
     results = Array.isArray(res.results) ? res.results : [];
 
-    return json(results.map(addNormalizedStoryMedia));
+    return jsonWithETag(request, results.map(addNormalizedStoryMedia), cors, 200);
   } catch (err: any) {
     return json(
       {

@@ -1,4 +1,5 @@
 import type { PagesFunction } from '@cloudflare/workers-types';
+import { notifyMentionedUsers } from '../utils/_mentions';
 
 type Env = { DB: D1Database };
 
@@ -54,7 +55,7 @@ export const onRequestOptions: PagesFunction = async () =>
 /**
  * POST /api/reels
  */
-export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
+export const onRequestPost: PagesFunction<Env> = async ({ request, env, waitUntil }) => {
   try {
     const body = await request.json().catch(() => ({} as any));
 
@@ -175,6 +176,18 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
       .run();
 
     const reel_id = Number(result.meta?.last_row_id || 0);
+
+    if (user_id && reel_id && (caption || Array.isArray(body.mentioned_user_ids) || Array.isArray(body.mentions))) {
+      await notifyMentionedUsers({
+        env,
+        actorId: user_id,
+        text: caption,
+        entityType: 'reel',
+        entityId: reel_id,
+        explicitMentionIds: body.mentioned_user_ids ?? body.mentions,
+        waitUntil,
+      });
+    }
 
     const row = await env.DB.prepare(
       `

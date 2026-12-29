@@ -1,7 +1,13 @@
 import type { PagesFunction } from "@cloudflare/workers-types";
 import { createNotification } from "../../../utils/createNotification";
+import {
+  normalizeStoredImageUrl,
+  parseCommentCreateInput,
+  toCommentIntOrNull,
+} from "../../../utils/_commentImage";
+import { notifyMentionedUsers } from "../../../utils/_mentions";
 
-type Env = { DB: D1Database };
+type Env = { DB: D1Database; R2?: R2Bucket };
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -79,6 +85,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env, params })
 
     const comments = ((results || []) as any[]).map((c) => ({
       ...c,
+      image_url: normalizeStoredImageUrl(c.image_url),
       is_hidden: !!c.hidden_scope,
       hidden_label:
         c.hidden_scope === "author"
@@ -101,23 +108,31 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env, params })
 
 /* =========================================================
    POST — create a comment or reply
+   Supports application/json AND multipart/form-data (image/file upload to R2)
    ========================================================= */
-export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }) => {
+export const onRequestPost: PagesFunction<Env> = async ({ request, env, params, waitUntil }) => {
   try {
     if (!env.DB) return json({ success: false, error: "DB binding missing (DB)" }, 500);
 
     const storyId = toInt((params as any)?.id, 0);
-    const body: any = await request.json().catch(() => ({}));
+    if (!storyId) return json({ success: false, error: "Invalid story id" }, 400);
+
+    const parsed = await parseCommentCreateInput(request, env);
+    if (!parsed.ok) {
+      return json(
+        { success: false, error: parsed.error || "Invalid comment payload" },
+        parsed.status || 400
+      );
+    }
 
     const headerUserId = toInt(request.headers.get("x-user-id"), 0);
-    const bodyUserId = toInt(body.user_id, 0);
+    const bodyUserId = toInt(parsed.user_id_raw, 0);
     const userId = headerUserId || bodyUserId || 0;
 
-    const parentId = body.parent_id == null ? null : toInt(body.parent_id, 0);
-    const content = toStr(body.content, "").trim();
-    const image_url = toStr(body.image_url, "").trim() || null;
+    const parentId = toCommentIntOrNull(parsed.parent_comment_id_raw);
+    const content = parsed.text;
+    const image_url = parsed.image_url;
 
-    if (!storyId) return json({ success: false, error: "Invalid story id" }, 400);
     if (!userId) return json({ success: false, error: "user_id is required" }, 400);
     if (!content && !image_url) {
       return json({ success: false, error: "content or image_url is required" }, 400);
@@ -164,7 +179,7 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }
 
     const commentId = Number(result.meta?.last_row_id || 0);
 
-    const comment = await env.DB
+    const comment: any = await env.DB
       .prepare(
         `SELECT
            sc.id, sc.story_id, sc.user_id, sc.parent_id, sc.content, sc.image_url,
@@ -179,6 +194,9 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }
       .first();
 
     const storyOwnerId = toInt(story.user_id, 0);
+    const replyPreview = content || (image_url ? "Replied with a photo" : "replied to your comment");
+    const commentPreview = content || (image_url ? "Commented with a photo" : "commented on your story");
+    const notifCtx = { waitUntil } as any;
 
     if (parentId && parentComment) {
       const parentOwnerId = toInt(parentComment.user_id, 0);
@@ -192,7 +210,8 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }
             "story_comment",
             parentId,
             `story_comment:${parentId}:reply`,
-            "replied to your comment"
+            replyPreview,
+            notifCtx
           );
         } catch (_) {}
       }
@@ -207,13 +226,32 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env, params }
             "story",
             storyId,
             `story:${storyId}:discuss`,
-            "commented on your story"
+            commentPreview,
+            notifCtx
           );
         } catch (_) {}
       }
     }
 
-    return json({ success: true, comment }, 201);
+    if (content || Array.isArray(parsed.rawFields?.mentioned_user_ids) || Array.isArray(parsed.rawFields?.mentions)) {
+      await notifyMentionedUsers({
+        env,
+        actorId: userId,
+        text: content,
+        entityType: "story",
+        entityId: storyId,
+        parentId: commentId,
+        commentId,
+        explicitMentionIds: parsed.rawFields?.mentioned_user_ids ?? parsed.rawFields?.mentions,
+        waitUntil,
+      });
+    }
+
+    const normalizedComment = comment
+      ? { ...comment, image_url: normalizeStoredImageUrl(comment.image_url) }
+      : null;
+
+    return json({ success: true, comment: normalizedComment }, 201);
   } catch (err: any) {
     return json(
       { success: false, error: err?.message || "Failed to create comment" },
