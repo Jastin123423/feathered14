@@ -37,16 +37,30 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
   if (!callee_id) return json({ error: "Missing callee_id" }, 400);
   if (callee_id === me) return json({ error: "You cannot call yourself" }, 400);
 
-  // Optional: reuse existing ringing call (prevents duplicates)
+  // Auto-expire stale ringing calls older than 45 seconds (prevents ghost calls)
+  await ctx.env.DB.prepare(
+    `UPDATE calls
+     SET status='missed', updated_at=CURRENT_TIMESTAMP
+     WHERE status='ringing'
+       AND (strftime('%s','now') - strftime('%s', created_at)) >= 45`
+  ).run().catch(() => {});
+
+  // Reuse only a fresh existing ringing call between the same pair
   const existing = await ctx.env.DB.prepare(
-    `SELECT id FROM calls
+    `SELECT id, call_type FROM calls
      WHERE caller_id=? AND callee_id=? AND status='ringing'
+       AND (strftime('%s','now') - strftime('%s', created_at)) < 45
      ORDER BY created_at DESC
      LIMIT 1`
   ).bind(me, callee_id).first<any>();
 
   if (existing?.id) {
-    return json({ ok: true, call_id: String(existing.id), call_type, reused: true });
+    return json({
+      ok: true,
+      call_id: String(existing.id),
+      call_type: existing.call_type === "video" ? "video" : call_type,
+      reused: true,
+    });
   }
 
   const call_id = newId();
@@ -57,9 +71,6 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
   )
     .bind(call_id, me, callee_id, call_type)
     .run();
-
-  // ✅ NO call_signals insert here.
-  // Frontend will send the REAL SDP "offer" via /api/calls/signal
 
   return json({ ok: true, call_id, call_type });
 };

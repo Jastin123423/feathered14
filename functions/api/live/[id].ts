@@ -1,0 +1,192 @@
+// functions/api/live/[id].ts
+// GET   /api/live/:id — stream details, real viewer count, follow/mod status
+// PATCH /api/live/:id — host heartbeat or title update
+// POST  /api/live/:id — host ends live stream & persists R2 recording URL
+import type { PagesFunction } from "@cloudflare/workers-types";
+import {
+  buildLiveCors,
+  countActiveViewers,
+  ensureLiveSchema,
+  safeInt,
+  safeStr,
+} from "../../utils/_liveSchema";
+
+type Env = { DB: D1Database };
+
+export const onRequest: PagesFunction<Env> = async (ctx) => {
+  const isGet = ctx.request.method === "GET";
+  const cors = buildLiveCors(ctx.request, "GET,PATCH,POST,OPTIONS", isGet);
+  const json = (data: any, status = 200) =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: { ...cors, "Content-Type": "application/json", "Cache-Control": "no-store" },
+    });
+
+  if (ctx.request.method === "OPTIONS") return new Response("", { status: 204, headers: cors });
+  if (!ctx.env.DB) return json({ ok: false, error: "DB binding missing" }, 500);
+
+  const streamId = safeStr((ctx.params as any)?.id).trim().slice(0, 128);
+  if (!streamId) return json({ ok: false, error: "Missing stream id" }, 400);
+
+  const ready = await ensureLiveSchema(ctx.env.DB);
+  if (!ready) return json({ ok: false, error: "Failed to initialize live storage" }, 500);
+
+  const me = safeInt(ctx.request.headers.get("x-user-id"));
+
+  const row = await ctx.env.DB.prepare(
+    `SELECT
+      ls.id, ls.host_id, ls.title, ls.status, ls.recording_url,
+      ls.peak_viewers, ls.likes_count, ls.started_at, ls.ended_at, ls.updated_at,
+      COALESCE(NULLIF(TRIM(u.name), ''), u.username, 'Creator') AS host_name,
+      u.username AS host_username,
+      u.profile_image_url AS host_avatar,
+      COALESCE(u.is_verified, 0) AS host_verified
+     FROM live_streams ls
+     LEFT JOIN users u ON u.id = ls.host_id
+     WHERE ls.id = ?
+     LIMIT 1`
+  )
+    .bind(streamId)
+    .first<any>()
+    .catch(() => null);
+
+  if (!row) return json({ ok: false, error: "Live stream not found" }, 404);
+  const hostId = safeInt(row.host_id);
+
+  if (ctx.request.method === "GET") {
+    const viewerCount =
+      row.status === "live" ? await countActiveViewers(ctx.env.DB, streamId, hostId) : 0;
+
+    let isFollowing = false;
+    let isMod = false;
+    let isKicked = false;
+
+    if (me > 0) {
+      if (me !== hostId) {
+        const followRow = await ctx.env.DB.prepare(
+          `SELECT 1 FROM user_follows WHERE follower_id = ? AND following_id = ? LIMIT 1`
+        )
+          .bind(me, hostId)
+          .first()
+          .catch(() => null);
+        isFollowing = Boolean(followRow);
+
+        const modRow = await ctx.env.DB.prepare(
+          `SELECT 1 FROM live_moderators WHERE stream_id = ? AND user_id = ? LIMIT 1`
+        )
+          .bind(streamId, me)
+          .first()
+          .catch(() => null);
+        isMod = Boolean(modRow);
+
+        const kickRow = await ctx.env.DB.prepare(
+          `SELECT is_kicked FROM live_viewers WHERE stream_id = ? AND user_id = ? LIMIT 1`
+        )
+          .bind(streamId, me)
+          .first<any>()
+          .catch(() => null);
+        isKicked = Boolean(kickRow?.is_kicked);
+      }
+    }
+
+    const commentCountRow = await ctx.env.DB.prepare(
+      `SELECT COUNT(*) AS c FROM live_comments WHERE stream_id = ? AND is_deleted = 0`
+    )
+      .bind(streamId)
+      .first<any>()
+      .catch(() => null);
+
+    return json({
+      ok: true,
+      stream: {
+        ...row,
+        host_verified: Boolean(row.host_verified),
+        viewer_count: viewerCount,
+        comments_count: safeInt(commentCountRow?.c, 0),
+        is_host: me > 0 && me === hostId,
+        is_moderator: isMod || (me > 0 && me === hostId),
+        is_following: isFollowing,
+        is_kicked: isKicked,
+      },
+    });
+  }
+
+  // Mutations require host authentication
+  if (!me) return json({ ok: false, error: "Authentication required" }, 401);
+  if (me !== hostId) return json({ ok: false, error: "Only the broadcaster can modify this stream" }, 403);
+
+  const body: any = await ctx.request.json().catch(() => ({}));
+
+  if (ctx.request.method === "PATCH") {
+    if (typeof body?.title === "string") {
+      const nextTitle = body.title.trim().slice(0, 120);
+      await ctx.env.DB.prepare(
+        `UPDATE live_streams SET title = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+      )
+        .bind(nextTitle, streamId)
+        .run();
+      return json({ ok: true, title: nextTitle });
+    }
+    await ctx.env.DB.prepare(
+      `UPDATE live_streams SET updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+    )
+      .bind(streamId)
+      .run();
+    return json({ ok: true });
+  }
+
+  if (ctx.request.method === "POST") {
+    const action = safeStr(body?.action).toLowerCase();
+    const rawRecUrl = safeStr(body?.recording_url).trim();
+    const safeRecUrl = /^https?:\/\//i.test(rawRecUrl) ? rawRecUrl.slice(0, 1024) : null;
+
+    if (action === "save_recording" && safeRecUrl) {
+      await ctx.env.DB.prepare(
+        `UPDATE live_streams SET recording_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+      )
+        .bind(safeRecUrl, streamId)
+        .run();
+      return json({ ok: true, recording_url: safeRecUrl });
+    }
+
+    if (action === "end") {
+      await ctx.env.DB.prepare(
+        `UPDATE live_streams
+         SET status = 'ended',
+             ended_at = COALESCE(ended_at, CURRENT_TIMESTAMP),
+             recording_url = COALESCE(?, recording_url),
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`
+      )
+        .bind(safeRecUrl, streamId)
+        .run();
+
+      const commentsRow = await ctx.env.DB.prepare(
+        `SELECT COUNT(*) AS c FROM live_comments WHERE stream_id = ? AND is_deleted = 0 AND kind = 'comment'`
+      )
+        .bind(streamId)
+        .first<any>()
+        .catch(() => null);
+
+      const summary = await ctx.env.DB.prepare(
+        `SELECT id, title, status, peak_viewers, likes_count, recording_url, started_at, ended_at
+         FROM live_streams WHERE id = ? LIMIT 1`
+      )
+        .bind(streamId)
+        .first<any>()
+        .catch(() => null);
+
+      return json({
+        ok: true,
+        stream: {
+          ...(summary || row),
+          comments_count: safeInt(commentsRow?.c, 0),
+        },
+      });
+    }
+
+    return json({ ok: false, error: "Unsupported action" }, 400);
+  }
+
+  return json({ ok: false, error: "Method not allowed" }, 405);
+};

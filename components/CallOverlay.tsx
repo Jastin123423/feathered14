@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { getFallbackRTCConfig } from "../utils/webrtcHelpers";
 
 type CallMode = "audio" | "video";
 
@@ -22,12 +23,7 @@ type SigMsg =
   | { type: "peer-left"; user_id: string }
   | { type: "hangup"; to?: string; from?: string };
 
-const rtcConfig: RTCConfiguration = {
-  iceServers: [
-    { urls: ["stun:stun.l.google.com:19302"] },
-    { urls: ["stun:stun1.l.google.com:19302"] },
-  ],
-};
+const rtcConfig: RTCConfiguration = getFallbackRTCConfig();
 
 export const CallOverlay: React.FC<Props> = ({
   open,

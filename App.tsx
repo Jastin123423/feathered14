@@ -13,6 +13,12 @@ import {
   Feed,
 } from './components/Feed';
 import { StoryReel, CreateStoryModal, StoryViewerModal, StoryCommentsSheet } from './components/Story';
+import { LiveStreamModal } from './components/live/LiveStreamModal';
+import {
+  formatCompactCount as formatLiveCount,
+  getInitials as getLiveInitials,
+  type LiveStreamSummary,
+} from './components/live/types';
 import { UserProfile } from './components/UserProfile';
 import { MarketplacePage, ProductDetailModal } from './components/Marketplace';
 import { ReelsFeed } from './components/Reels';
@@ -48,6 +54,7 @@ import { TermsOfServicePage } from './components/TermsOfService';
 import { ChatWindow } from './components/Chat';
 import { ChatsList } from './components/ChatsList';
 import { CallScreen } from './components/CallScreen';
+import { CallRingtone } from './utils/webrtcHelpers';
 import Recorder from './components/Recorder';
 import { ReelCameraCreator } from './components/Reels';
 import { NotificationsPage } from './components/NotificationsPage';
@@ -2952,10 +2959,105 @@ const [showStoryComments, setShowStoryComments] = useState(false);
   const [activeStoryId, setActiveStoryId] = useState<number | null>(null);
   const [showCreateStoryModal, setShowCreateStoryModal] = useState(false);
 
+  // Live streaming state (backed by real D1 /api/live/* endpoints)
+  const [liveStreams, setLiveStreams] = useState<LiveStreamSummary[]>([]);
+  const [showLiveModal, setShowLiveModal] = useState(false);
+  const [liveModalMode, setLiveModalMode] = useState<'broadcast' | 'watch'>('watch');
+  const [activeLiveStreamId, setActiveLiveStreamId] = useState<string | null>(null);
+  const [activeLiveStreamSummary, setActiveLiveStreamSummary] = useState<LiveStreamSummary | null>(null);
 
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [activeTab, setActiveTab] = useState<'home' | 'reels' | 'marketplace' | 'groups'>('home');
   const [view, setView] = useState<View>('home');
+
+  const refreshLiveStreams = useCallback(async () => {
+    try {
+      const res = await fetch(resolveApiUrl('/api/live/streams'), {
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) return;
+      const data: any = await res.json().catch(() => null);
+      if (data?.ok && Array.isArray(data.streams)) {
+        setLiveStreams(data.streams);
+      }
+    } catch {
+      // Leave existing list untouched on transient network errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (view !== 'home') return;
+    refreshLiveStreams();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && !showLiveModal) {
+        refreshLiveStreams();
+      }
+    }, 20000);
+    return () => window.clearInterval(timer);
+  }, [view, showLiveModal, refreshLiveStreams]);
+
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const deepLiveId = params.get('live')?.trim();
+      if (deepLiveId) {
+        setActiveLiveStreamId(deepLiveId);
+        setActiveLiveStreamSummary(null);
+        setLiveModalMode('watch');
+        setShowLiveModal(true);
+      }
+    } catch {}
+  }, []);
+
+  const handleOpenLiveBroadcast = useCallback(() => {
+    if (!requireAuth('Going live')) return;
+    setActiveLiveStreamId(null);
+    setActiveLiveStreamSummary(null);
+    setLiveModalMode('broadcast');
+    setShowLiveModal(true);
+  }, [currentUser]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleWatchLiveStream = useCallback((stream: LiveStreamSummary) => {
+    setActiveLiveStreamId(stream.id);
+    setActiveLiveStreamSummary(stream);
+    setLiveModalMode('watch');
+    setShowLiveModal(true);
+  }, []);
+
+  const handleShareLiveReplayToFeed = useCallback(
+    async (recordingUrl: string, liveTitle: string) => {
+      if (!currentUser || !recordingUrl) return;
+      const content = liveTitle ? `Live replay: ${liveTitle}` : 'Watch my live replay';
+      const payload = {
+        user_id: currentUser.id,
+        content,
+        media_url: recordingUrl,
+        media_type: 'video',
+        media_urls: [recordingUrl],
+        media_types: ['video/webm'],
+        visibility: 'public',
+        type: 'video',
+        feed_key: `live-replay:${Date.now()}`,
+      };
+      const data = await apiFetch('/api/posts', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      const newPostRaw = data?.post ?? {
+        ...payload,
+        post_id: data?.post_id ?? data?.id ?? Date.now(),
+        created_at: new Date().toISOString(),
+      };
+      const normalized = normalizePost(newPostRaw);
+      setPosts((prev) => {
+        const next = [normalized, ...safeArray(prev)];
+        lastGoodPostsRef.current = next;
+        stableFeedRef.current = next;
+        return next;
+      });
+    },
+    [currentUser]
+  );
   const [selectedReelId, setSelectedReelId] = useState<number | string | null>(null);
   const [badgeCounts, setBadgeCounts] = useState({
   home: 0,
@@ -2973,9 +3075,10 @@ const [showStoryComments, setShowStoryComments] = useState(false);
   const [isChatOpen, setIsChatOpen] = useState(false);
   const [isChatsListOpen, setIsChatsListOpen] = useState(false);
   const [incomingCall, setIncomingCall] = useState<any>(null);
+  const [pendingIncomingCall, setPendingIncomingCall] = useState<any>(null);
   const [pendingReelFile, setPendingReelFile] = useState<File | null>(null);
   const [pendingFreshPosts, setPendingFreshPosts] = useState<any[]>([]);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const callRingtoneRef = useRef<CallRingtone | null>(null);
   const reelVideoInputRef = useRef<HTMLInputElement>(null);
   const viewRef = useRef<View>('home');
   const isChatOpenRef = useRef<boolean>(false);
@@ -4586,26 +4689,41 @@ const handleMusicShareComplete = useCallback((destination: string, data?: any, t
 }, []);
 
   // Adaptive foreground-only incoming call polling:
-  // 1.5s while actively ringing, 5s on Messages/Chat view, 20s idle in foreground, 0 in background.
+  // 1.5s while actively ringing, 5s on Messages list, 20s idle in foreground, 0 in background.
+  // Skips showing duplicate global popup when ChatWindow is already open (ChatWindow handles calls directly).
   useEffect(() => {
     if (!currentUser?.id) return;
 
-    if (!audioRef.current) {
-      audioRef.current = new Audio('/sounds/ringtone.mp3');
-      audioRef.current.loop = true;
+    if (!callRingtoneRef.current) {
+      callRingtoneRef.current = new CallRingtone();
     }
 
     const stopPolling = createForegroundPoller(
       async () => {
         try {
-          const res = await apiFetch(`/api/calls/incoming?user_id=${currentUser.id}`);
+          if (isChatOpenRef.current) {
+            if (incomingCallRef.current) {
+              callRingtoneRef.current?.stop();
+              setIncomingCall(null);
+            }
+            return;
+          }
+
+          const res = await apiFetch('/api/calls/incoming', {
+            headers: { 'x-user-id': String(currentUser.id) },
+          });
           const call = res?.call;
 
-          if (call?.id && call?.status === "ringing") {
+          if (call?.id && call?.status === 'ringing') {
+            const prevId = incomingCallRef.current?.id;
             setIncomingCall(call);
-            if (audioRef.current) {
-              audioRef.current.play().catch(e => console.log('Ringtone play failed:', e));
+            if (String(prevId || '') !== String(call.id)) {
+              callRingtoneRef.current?.start('incoming');
             }
+          } else if (incomingCallRef.current) {
+            // Caller canceled or call expired
+            callRingtoneRef.current?.stop();
+            setIncomingCall(null);
           }
         } catch (error) {
           console.debug('Call polling error:', error);
@@ -4621,10 +4739,7 @@ const handleMusicShareComplete = useCallback((destination: string, data?: any, t
 
     return () => {
       stopPolling();
-      if (audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current.currentTime = 0;
-      }
+      callRingtoneRef.current?.stop();
     };
   }, [currentUser]);
 
@@ -12677,7 +12792,53 @@ return (
           if (!requireAuth('Creating events')) return;
           setShowCreateEventModal(true);
         }}
+        onLiveClick={handleOpenLiveBroadcast}
       />
+    )}
+
+    {liveStreams.length > 0 && (
+      <div className="w-full bg-[#0F172A] border-b border-[#1E293B] px-3.5 py-2.5">
+        <div className="flex items-center gap-2 mb-2">
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-extrabold tracking-wide text-white bg-[#EF4444] px-2 py-0.5 rounded">
+            <span className="w-1.5 h-1.5 rounded-full bg-white" />
+            LIVE NOW
+          </span>
+          <span className="text-[12px] text-[#94A3B8] tabular-nums">
+            {liveStreams.length} {liveStreams.length === 1 ? 'creator' : 'creators'} live
+          </span>
+        </div>
+        <div className="flex items-center gap-2.5 overflow-x-auto pb-1">
+          {liveStreams.map((ls) => (
+            <button
+              key={ls.id}
+              type="button"
+              onClick={() => handleWatchLiveStream(ls)}
+              className="flex items-center gap-2.5 pl-1.5 pr-3.5 py-1.5 rounded-full bg-[#1E293B]/80 hover:bg-[#1E293B] transition-colors shrink-0 max-w-[230px] text-left"
+            >
+              <div className="relative shrink-0">
+                {ls.host_avatar ? (
+                  <img
+                    src={ls.host_avatar}
+                    alt={ls.host_name}
+                    referrerPolicy="no-referrer"
+                    className="w-9 h-9 rounded-full object-cover ring-2 ring-[#EF4444]"
+                  />
+                ) : (
+                  <div className="w-9 h-9 rounded-full bg-white/15 text-white text-[12px] font-bold flex items-center justify-center ring-2 ring-[#EF4444]">
+                    {getLiveInitials(ls.host_name)}
+                  </div>
+                )}
+              </div>
+              <div className="min-w-0 leading-tight">
+                <div className="text-[13px] font-semibold text-white truncate">{ls.host_name}</div>
+                <div className="text-[11px] text-[#94A3B8] truncate tabular-nums">
+                  {ls.title ? ls.title : `${formatLiveCount(ls.viewer_count)} watching`}
+                </div>
+              </div>
+            </button>
+          ))}
+        </div>
+      </div>
     )}
 
     <StoryReel
@@ -13898,7 +14059,7 @@ return (
 
     {fullScreenImage && <ImageViewer imageUrl={fullScreenImage} onClose={() => setFullScreenImage(null)} />}
 
-    {incomingCall && currentUser && (
+    {incomingCall && !isChatOpen && currentUser && (
       <CallScreen
         open={true}
         mode={incomingCall.call_type === "video" ? "video" : "voice"}
@@ -13909,37 +14070,54 @@ return (
         camOn={true}
         speakerOn={true}
         onAccept={() => {
-          if (audioRef.current) {
-            audioRef.current.pause();
-            audioRef.current.currentTime = 0;
-          }
-          openChatWith(incomingCall.caller_id);
+          callRingtoneRef.current?.stop();
+          const callToAnswer = incomingCall;
+          const callerId = Number(callToAnswer.caller_id);
+          const matchedUser = users.find((u) => Number(u.id) === callerId);
+          const targetUser: User = matchedUser || ({
+            id: callerId,
+            name: callToAnswer.caller_name || callToAnswer.caller_username || "User",
+            username: callToAnswer.caller_username || "",
+            profile_image_url: callToAnswer.caller_avatar || callToAnswer.caller_profile_image_url || "",
+          } as User);
           setIncomingCall(null);
+          setPendingIncomingCall(callToAnswer);
+          setActiveChatUser(targetUser);
+          setIsChatOpen(true);
         }}
         onDecline={() => {
-          if (audioRef.current) {
-            audioRef.current.pause();
-            audioRef.current.currentTime = 0;
-          }
+          callRingtoneRef.current?.stop();
+          const callToDecline = incomingCall;
+          setIncomingCall(null);
           apiFetch(
             "/api/calls/signal",
             {
               method: "POST",
+              headers: { "x-user-id": String(currentUser.id) },
               body: JSON.stringify({
-                call_id: incomingCall.id,
-                to_user_id: incomingCall.caller_id,
+                call_id: callToDecline.id,
+                to_user_id: callToDecline.caller_id,
                 type: "decline",
               }),
             },
           ).catch(err => console.error('Failed to decline call:', err));
-          setIncomingCall(null);
         }}
         onHangup={() => {
-          if (audioRef.current) {
-            audioRef.current.pause();
-            audioRef.current.currentTime = 0;
-          }
+          callRingtoneRef.current?.stop();
+          const callToDecline = incomingCall;
           setIncomingCall(null);
+          apiFetch(
+            "/api/calls/signal",
+            {
+              method: "POST",
+              headers: { "x-user-id": String(currentUser.id) },
+              body: JSON.stringify({
+                call_id: callToDecline.id,
+                to_user_id: callToDecline.caller_id,
+                type: "decline",
+              }),
+            },
+          ).catch(() => {});
         }}
         onToggleMic={() => {}}
         onToggleCam={() => {}}
@@ -13954,6 +14132,8 @@ return (
         onClose={handleCloseChat}
         onSendMessage={handleSendMessage}
         onViewProduct={handleOpenProductById}
+        incomingCallToAnswer={pendingIncomingCall}
+        onIncomingCallHandled={() => setPendingIncomingCall(null)}
       />
     )}
 
@@ -14064,6 +14244,28 @@ return (
       {/* Floating Upload Progress Pill */}
       {postUploadState && (
         <PostUploadBottomPill uploadState={postUploadState} />
+      )}
+
+      {/* Full-screen Live Streaming Modal (broadcaster & viewer) */}
+      {showLiveModal && currentUser && (
+        <LiveStreamModal
+          open={showLiveModal}
+          mode={liveModalMode}
+          streamId={activeLiveStreamId}
+          initialStream={activeLiveStreamSummary}
+          currentUser={currentUser}
+          onClose={() => {
+            setShowLiveModal(false);
+            setActiveLiveStreamId(null);
+            setActiveLiveStreamSummary(null);
+            refreshLiveStreams();
+          }}
+          onProfileClick={(id) => openProfile(id)}
+          onShareReplayToFeed={handleShareLiveReplayToFeed}
+          onStreamEnded={() => {
+            refreshLiveStreams();
+          }}
+        />
       )}
     </div>
   );

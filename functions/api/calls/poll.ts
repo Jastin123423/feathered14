@@ -33,9 +33,9 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
   const after = toInt(url.searchParams.get("after"), 0);
   if (!call_id) return json({ error: "Missing call_id" }, 400);
 
-  // ✅ Ensure requester is part of the call (prevents leaking call events)
+  // Ensure requester is part of the call (prevents leaking call events)
   const callRow = await ctx.env.DB.prepare(
-    `SELECT caller_id, callee_id FROM calls WHERE id=? LIMIT 1`
+    `SELECT caller_id, callee_id, status FROM calls WHERE id=? LIMIT 1`
   )
     .bind(call_id)
     .first<any>();
@@ -51,7 +51,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
      FROM call_signals
      WHERE call_id=? AND to_user_id=? AND id>?
      ORDER BY id ASC
-     LIMIT 50`
+     LIMIT 100`
   )
     .bind(call_id, me, after)
     .all();
@@ -73,5 +73,10 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
 
   const lastId = rows.length ? rows[rows.length - 1].id : after;
 
-  return json({ ok: true, events: rows, cursor: lastId });
+  return json({
+    ok: true,
+    events: rows,
+    cursor: lastId,
+    call_status: safeStr(callRow.status),
+  });
 };

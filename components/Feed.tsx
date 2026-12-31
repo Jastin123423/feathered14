@@ -9213,6 +9213,7 @@ export const CreatePost: React.FC<{
   onPhotoClick: () => void;
   onVideoClick: () => void;
   onCreateEventClick: () => void;
+  onLiveClick?: () => void;
 }> = ({
   currentUser,
   onProfileClick,
@@ -9220,6 +9221,7 @@ export const CreatePost: React.FC<{
   onPhotoClick,
   onVideoClick,
   onCreateEventClick,
+  onLiveClick,
 }) => (
   <div className="w-full bg-[#0F172A] border-b border-[#1E293B] p-3.5 sm:p-4">
     <div className="flex items-center gap-3 mb-2.5">
@@ -9254,9 +9256,9 @@ export const CreatePost: React.FC<{
       <button
         type="button"
         className="flex items-center justify-center flex-1 gap-2 py-2 px-1 hover:bg-[#1E293B] rounded-xl cursor-pointer transition-colors focus:outline-none"
-        onClick={onClick}
+        onClick={onLiveClick || onClick}
       >
-        <i className="fas fa-video text-[#1877F2] text-[18px] sm:text-[20px]"></i>
+        <i className="fas fa-video text-[#EF4444] text-[18px] sm:text-[20px]"></i>
         <span className="text-[#94A3B8] hover:text-[#F8FAFC] font-semibold text-[13px] sm:text-[14px] hidden sm:block transition-colors">
           Live
         </span>

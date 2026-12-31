@@ -9,6 +9,25 @@ import {
   PRESENCE_HEARTBEAT_INTERVAL_MS,
   PRESENCE_HEARTBEAT_MIN_GUARD_MS,
 } from "../utils/foregroundPoller";
+import {
+  fetchRTCConfiguration,
+  fetchTurnRTCConfiguration,
+  inspectPeerConnectionStats,
+  reportCallUsage,
+  getCallMediaStream,
+  CallRingtone,
+  type ConnectionPathStats,
+} from "../utils/webrtcHelpers";
+import {
+  AdaptiveQualityController,
+  applyPreferredVideoCodecs,
+  optimizeOpusSdp,
+  getCallQualityPreference,
+  setCallQualityPreference,
+  getOptimizedVideoConstraints,
+  CALL_QUALITY_MODE_INFO,
+  type CallQualityMode,
+} from "../utils/adaptiveCallQuality";
 
 /* ============================================================
    ✅ CACHE HELPERS FOR LOCAL ATTACHMENT CACHING
@@ -977,6 +996,8 @@ type ChatWindowProps = {
   onClose: () => void;
   onSendMessage?: (t: string, s?: string) => void;
   onViewProduct?: (productId: number) => void;
+  incomingCallToAnswer?: any | null;
+  onIncomingCallHandled?: () => void;
 };
 
 type ActionModalState =
@@ -994,7 +1015,15 @@ type ActionModalState =
 /* ============================================================
    ✅ Main ChatWindow
 ============================================================ */
-export const ChatWindow: React.FC<ChatWindowProps> = ({ currentUser, recipient, onClose, onSendMessage, onViewProduct }) => {
+export const ChatWindow: React.FC<ChatWindowProps> = ({
+  currentUser,
+  recipient,
+  onClose,
+  onSendMessage,
+  onViewProduct,
+  incomingCallToAnswer = null,
+  onIncomingCallHandled,
+}) => {
   const currentUserId = safeNum((currentUser as any)?.id);
   const recipientId = safeNum((recipient as any)?.id);
 
@@ -1040,17 +1069,25 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ currentUser, recipient, 
   // Call states
   const [callOpen, setCallOpen] = useState(false);
   const [callMode, setCallMode] = useState<"voice" | "video">("voice");
-  const [callPhase, setCallPhase] = useState<"incoming" | "outgoing" | "connecting" | "active" | "ended">("ended");
+  const [callPhase, setCallPhase] = useState<"incoming" | "outgoing" | "connecting" | "reconnecting" | "active" | "ended">("ended");
+  const [callErrorText, setCallErrorText] = useState<string | null>(null);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(true);
   const [speakerOn, setSpeakerOn] = useState(true);
+  const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
   const [callPeerId, setCallPeerId] = useState<number>(0);
   const [callPeerName, setCallPeerName] = useState<string>("");
   const [callPeerAvatar, setCallPeerAvatar] = useState<string | null>(null);
   const callPeerIdRef = useRef(0);
+  const callModeRef = useRef<"voice" | "video">("voice");
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const remoteStreamRef = useRef<MediaStream | null>(null);
+  const ringtoneRef = useRef<CallRingtone | null>(null);
   useEffect(() => { callPeerIdRef.current = callPeerId; }, [callPeerId]);
+  useEffect(() => { callModeRef.current = callMode; }, [callMode]);
+  useEffect(() => { localStreamRef.current = localStream; }, [localStream]);
 
   const setCallPeer = (id: number, name?: string, avatar?: string | null) => {
     setCallPeerId(id);
@@ -1061,13 +1098,12 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ currentUser, recipient, 
   const [callSeconds, setCallSeconds] = useState(0);
   const callTimerRef = useRef<number | null>(null);
   const callStartedAtRef = useRef<number | null>(null);
-  const ringRef = useRef<AudioContext | null>(null);
-  const ringOscRef = useRef<OscillatorNode | null>(null);
-  const ringGainRef = useRef<GainNode | null>(null);
+  const outgoingTimeoutRef = useRef<number | null>(null);
   const callEndReasonRef = useRef<"declined" | "hangup" | "remote_hangup" | "none">("none");
   const callInitiatorRef = useRef<"me" | "them" | "none">("none");
   const missedLoggedRef = useRef<Set<string>>(new Set());
   const lastIncomingShownRef = useRef<string | null>(null);
+  const autoAnsweredCallIdRef = useRef<string | null>(null);
   const callPhaseRef = useRef(callPhase);
   useEffect(() => { callPhaseRef.current = callPhase; }, [callPhase]);
 
@@ -1076,21 +1112,91 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ currentUser, recipient, 
   const [callId, setCallId] = useState<string | null>(null);
   const [callCursor, setCallCursor] = useState(0);
   const [incomingPopup, setIncomingPopup] = useState<any>(null);
-  
+
   const callCursorRef = useRef(0);
   const callIdRef = useRef<string | null>(null);
   const incomingPopupRef = useRef<any>(null);
   const recipientIdRef = useRef<number>(0);
-  
+
   const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
   const callPollRef = useRef<number | null>(null);
+  const pollInFlightRef = useRef(false);
+  const processedSignalIdsRef = useRef<Set<number>>(new Set());
   const remoteDescSetRef = useRef(false);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const disconnectGraceRef = useRef<number | null>(null);
+  const directConnectTimerRef = useRef<number | null>(null);
+  const statsIntervalRef = useRef<number | null>(null);
+  const networkSwitchTimerRef = useRef<number | null>(null);
+  const iceRestartAttemptsRef = useRef(0);
+  const makingRestartRef = useRef(false);
+  const turnEscalatedRef = useRef(false);
+  const callConnectedAtRef = useRef<number>(0);
+  const reportedConnectedRef = useRef(false);
+  const lastPathStatsRef = useRef<ConnectionPathStats | null>(null);
+  const relayBytesSentRef = useRef(0);
+  const relayBytesReceivedRef = useRef(0);
+  const adaptiveControllerRef = useRef<AdaptiveQualityController | null>(null);
+  const [callQualityMode, setCallQualityMode] = useState<CallQualityMode>(() =>
+    getCallQualityPreference()
+  );
+  const callQualityModeRef = useRef<CallQualityMode>(callQualityMode);
+  const [showCallQualityMenu, setShowCallQualityMenu] = useState(false);
+  const [videoPausedForAudio, setVideoPausedForAudio] = useState(false);
+  const endingCallRef = useRef(false);
+
+  useEffect(() => {
+    callQualityModeRef.current = callQualityMode;
+  }, [callQualityMode]);
+
+  const selectCallQualityMode = (nextMode: CallQualityMode) => {
+    setCallQualityMode(nextMode);
+    callQualityModeRef.current = nextMode;
+    setCallQualityPreference(nextMode);
+    setShowCallQualityMenu(false);
+    adaptiveControllerRef.current?.setQualityMode(nextMode).catch(() => {});
+  };
+
+  const applyOptimizedLocalDescription = async (
+    pc: RTCPeerConnection,
+    desc: RTCSessionDescriptionInit
+  ): Promise<RTCSessionDescriptionInit> => {
+    const tunedSdp = desc.sdp
+      ? optimizeOpusSdp(desc.sdp, callQualityModeRef.current)
+      : desc.sdp;
+    const tunedDesc: RTCSessionDescriptionInit = { type: desc.type, sdp: tunedSdp };
+    try {
+      await pc.setLocalDescription(tunedDesc);
+      return tunedDesc;
+    } catch {
+      await pc.setLocalDescription(desc);
+      return desc;
+    }
+  };
 
   const clearDisconnectGrace = () => {
     if (disconnectGraceRef.current) window.clearTimeout(disconnectGraceRef.current);
     disconnectGraceRef.current = null;
+  };
+
+  const clearDirectConnectTimer = () => {
+    if (directConnectTimerRef.current) window.clearTimeout(directConnectTimerRef.current);
+    directConnectTimerRef.current = null;
+  };
+
+  const clearStatsMonitor = () => {
+    if (statsIntervalRef.current) window.clearInterval(statsIntervalRef.current);
+    statsIntervalRef.current = null;
+  };
+
+  const clearNetworkSwitchTimer = () => {
+    if (networkSwitchTimerRef.current) window.clearTimeout(networkSwitchTimerRef.current);
+    networkSwitchTimerRef.current = null;
+  };
+
+  const clearOutgoingTimeout = () => {
+    if (outgoingTimeoutRef.current) window.clearTimeout(outgoingTimeoutRef.current);
+    outgoingTimeoutRef.current = null;
   };
 
   useEffect(() => { callIdRef.current = callId; }, [callId]);
@@ -1493,47 +1599,19 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ currentUser, recipient, 
     };
   }, [heartbeat, fetchRecipientPresence]);
 
-  // Ringtone helpers
+  // Ringtone helpers (synthesized Web Audio API — zero missing MP3 assets)
   const startRingtone = (type: "incoming" | "outgoing") => {
-    stopRingtone();
-    try {
-      const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
-      ringRef.current = ctx;
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      ringOscRef.current = osc;
-      ringGainRef.current = gain;
-
-      osc.type = "sine";
-      osc.frequency.value = type === "incoming" ? 880 : 660;
-      gain.gain.value = 0.0001;
-
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start();
-
-      let on = false;
-      const tick = () => {
-        if (!ringGainRef.current) return;
-        on = !on;
-        ringGainRef.current.gain.setTargetAtTime(on ? 0.06 : 0.0001, ctx.currentTime, 0.02);
-        const delay = type === "incoming" ? 650 : 450;
-        window.setTimeout(tick, delay);
-      };
-      tick();
-    } catch {}
+    if (!ringtoneRef.current) ringtoneRef.current = new CallRingtone();
+    ringtoneRef.current.start(type);
   };
 
   const stopRingtone = () => {
-    try { ringOscRef.current?.stop(); } catch {}
-    try { ringOscRef.current?.disconnect(); ringGainRef.current?.disconnect(); } catch {}
-    ringOscRef.current = null;
-    ringGainRef.current = null;
-    try { ringRef.current?.close(); } catch {}
-    ringRef.current = null;
+    ringtoneRef.current?.stop();
   };
 
   const startCallTimer = () => {
+    // Only start once per active call so repeated connected/completed events never reset 0:00
+    if (callStartedAtRef.current) return;
     stopCallTimer();
     callStartedAtRef.current = Date.now();
     setCallSeconds(0);
@@ -1555,28 +1633,20 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ currentUser, recipient, 
     return `${mm}:${ss < 10 ? "0" : ""}${ss}`;
   };
 
-  const getRTCConfiguration = (): RTCConfiguration => ({
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' },
-      { urls: 'stun:stun3.l.google.com:19302' },
-      { urls: 'stun:stun4.l.google.com:19302' }
-    ],
-    iceCandidatePoolSize: 10,
-  });
-
   const flushPendingIce = async (pc: RTCPeerConnection) => {
     const list = pendingIceRef.current.splice(0);
     for (const c of list) {
-      try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch {}
+      if (!c || !c.candidate) continue;
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(c));
+      } catch {}
     }
   };
 
-  const logMissedOnce = async (callId: string, args: { mode: "voice" | "video"; direction: "incoming" | "outgoing" }) => {
-    if (!callId) return;
-    if (missedLoggedRef.current.has(callId)) return;
-    missedLoggedRef.current.add(callId);
+  const logMissedOnce = async (callIdArg: string, args: { mode: "voice" | "video"; direction: "incoming" | "outgoing" }) => {
+    if (!callIdArg) return;
+    if (missedLoggedRef.current.has(callIdArg)) return;
+    missedLoggedRef.current.add(callIdArg);
     if (missedLoggedRef.current.size > 200) missedLoggedRef.current = new Set();
     await sendCallLog({ kind: "missed", mode: args.mode, direction: args.direction });
   };
@@ -1594,81 +1664,425 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ currentUser, recipient, 
     } catch {}
   };
 
-  const sendSignal = async (cid: string, toUserId: number, type: string, payload?: any) => {
-    await apiFetch(
-      "/api/calls/signal",
-      {
-        method: "POST",
-        body: JSON.stringify({
+  const sendSignal = async (
+    cid: string,
+    toUserId: number,
+    type: string,
+    payload?: any,
+    retries = 1
+  ) => {
+    let lastErr: any = null;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        await apiFetch(
+          "/api/calls/signal",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              call_id: cid,
+              to_user_id: toUserId,
+              type,
+              payload: payload ?? null,
+            }),
+          },
+          currentUserId
+        );
+        return;
+      } catch (err: any) {
+        lastErr = err;
+        // Do not retry on definitive 4xx errors (ended, forbidden, etc.)
+        const msg = String(err?.message || "");
+        if (msg.includes("409") || msg.includes("already ended") || msg.includes("403") || msg.includes("404")) {
+          throw err;
+        }
+        if (attempt < retries) {
+          await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+        }
+      }
+    }
+    throw lastErr;
+  };
+
+  const applyTurnConfiguration = async (
+    cid: string,
+    pc: RTCPeerConnection
+  ): Promise<boolean> => {
+    if (turnEscalatedRef.current) return true;
+    const turnRes = await fetchTurnRTCConfiguration({
+      userId: currentUserId,
+      callId: cid,
+      callMode: callModeRef.current,
+    });
+    if (!turnRes.hasTurn) return false;
+    try {
+      pc.setConfiguration({
+        iceServers: turnRes.config.iceServers,
+        // Keep "all" so ICE still prefers direct P2P whenever reachable
+        iceTransportPolicy: "all",
+      });
+      turnEscalatedRef.current = true;
+      return true;
+    } catch {
+      try {
+        pc.setConfiguration(turnRes.config);
+        turnEscalatedRef.current = true;
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  };
+
+  const sampleConnectionStats = async (
+    cid: string,
+    pc: RTCPeerConnection,
+    isInitialConnect = false
+  ) => {
+    if (!cid || pc.signalingState === "closed" || pc.connectionState === "closed") return;
+    const stats = await inspectPeerConnectionStats(pc);
+    if (stats.connectionType === "unknown") return;
+
+    const prev = lastPathStatsRef.current;
+    if (prev) {
+      const deltaSent = Math.max(0, stats.bytesSent - prev.bytesSent);
+      const deltaRecv = Math.max(0, stats.bytesReceived - prev.bytesReceived);
+      if (stats.connectionType === "relay" || prev.connectionType === "relay") {
+        relayBytesSentRef.current += deltaSent;
+        relayBytesReceivedRef.current += deltaRecv;
+      }
+    } else if (stats.connectionType === "relay") {
+      relayBytesSentRef.current += stats.bytesSent;
+      relayBytesReceivedRef.current += stats.bytesReceived;
+    }
+
+    const pathChanged = Boolean(prev && prev.connectionType !== stats.connectionType);
+    lastPathStatsRef.current = stats;
+
+    // Keep adaptive quality controller informed of direct vs TURN relay path
+    if (isInitialConnect || pathChanged) {
+      adaptiveControllerRef.current?.setRelayState(stats.connectionType === "relay").catch(() => {});
+    }
+
+    if (!reportedConnectedRef.current) {
+      reportedConnectedRef.current = true;
+      reportCallUsage(
+        {
           call_id: cid,
-          to_user_id: toUserId,
-          type,
-          payload: payload ?? null,
-        }),
-      },
-      currentUserId
-    );
+          event: "connected",
+          call_mode: callModeRef.current,
+          connection_type: stats.connectionType,
+          candidate_type: stats.candidateType,
+          protocol: stats.protocol,
+          turn_fallback_used: turnEscalatedRef.current || stats.connectionType === "relay",
+          ice_restarts: iceRestartAttemptsRef.current,
+        },
+        currentUserId
+      );
+    } else if (pathChanged) {
+      reportCallUsage(
+        {
+          call_id: cid,
+          event: "path_changed",
+          call_mode: callModeRef.current,
+          connection_type: stats.connectionType,
+          candidate_type: stats.candidateType,
+          protocol: stats.protocol,
+          turn_fallback_used: turnEscalatedRef.current || stats.connectionType === "relay",
+          bytes_sent: stats.bytesSent,
+          bytes_received: stats.bytesReceived,
+          relay_bytes_sent: relayBytesSentRef.current,
+          relay_bytes_received: relayBytesReceivedRef.current,
+          ice_restarts: iceRestartAttemptsRef.current,
+        },
+        currentUserId
+      );
+    }
+  };
+
+  const startStatsMonitor = (cid: string, pc: RTCPeerConnection) => {
+    clearStatsMonitor();
+    sampleConnectionStats(cid, pc, true).catch(() => {});
+    statsIntervalRef.current = window.setInterval(() => {
+      if (peerConnectionRef.current !== pc || callIdRef.current !== cid) {
+        clearStatsMonitor();
+        return;
+      }
+      sampleConnectionStats(cid, pc, false).catch(() => {});
+    }, 10_000);
+  };
+
+  const scheduleDirectConnectFallback = (
+    cid: string,
+    otherUserId: number,
+    pc: RTCPeerConnection
+  ) => {
+    clearDirectConnectTimer();
+    if (turnEscalatedRef.current) return;
+    // Give direct P2P 5 seconds to connect before escalating to Cloudflare TURN
+    directConnectTimerRef.current = window.setTimeout(() => {
+      if (peerConnectionRef.current !== pc || callIdRef.current !== cid) return;
+      if (callPhaseRef.current === "ended") return;
+      const ist = pc.iceConnectionState;
+      const cst = pc.connectionState;
+      if (ist === "connected" || ist === "completed" || cst === "connected") return;
+      attemptIceRestart(cid, otherUserId, pc, true);
+    }, 5000);
+  };
+
+  const attemptIceRestart = async (
+    cid: string,
+    otherUserId: number,
+    pc: RTCPeerConnection,
+    escalateToTurn = false
+  ) => {
+    if (makingRestartRef.current) return;
+    if (pc.signalingState === "closed" || pc.connectionState === "closed") return;
+    if (iceRestartAttemptsRef.current >= 3) {
+      setCallErrorText("Connection lost. Please check your network.");
+      setTimeout(() => endCall(true), 1200);
+      return;
+    }
+
+    makingRestartRef.current = true;
+    clearDirectConnectTimer();
+    iceRestartAttemptsRef.current += 1;
+    setCallPhase("reconnecting");
+    setCallErrorText(null);
+
+    try {
+      let usingTurn = turnEscalatedRef.current;
+      if (escalateToTurn && !usingTurn) {
+        usingTurn = await applyTurnConfiguration(cid, pc);
+      }
+
+      // Only the caller initiates an ICE restart offer to avoid SDP glare;
+      // callee signals the caller to restart if needed.
+      if (callInitiatorRef.current === "me") {
+        const offer = await pc.createOffer({ iceRestart: true });
+        const localOffer = await applyOptimizedLocalDescription(pc, offer);
+        await sendSignal(
+          cid,
+          otherUserId,
+          "offer",
+          {
+            type: localOffer.type,
+            sdp: localOffer.sdp,
+            escalate_turn: usingTurn,
+          },
+          2
+        );
+      } else {
+        await sendSignal(
+          cid,
+          otherUserId,
+          "ice_restart",
+          { attempt: iceRestartAttemptsRef.current, escalate_turn: usingTurn },
+          1
+        );
+      }
+
+      if (!usingTurn) {
+        scheduleDirectConnectFallback(cid, otherUserId, pc);
+      }
+    } catch {
+      // Wait for grace timer to retry or terminate cleanly
+    } finally {
+      makingRestartRef.current = false;
+    }
   };
 
   const startPollingCallEvents = (cid: string) => {
     if (callPollRef.current) window.clearInterval(callPollRef.current);
-    callPollRef.current = window.setInterval(async () => {
+    pollInFlightRef.current = false;
+
+    const tick = async () => {
+      if (pollInFlightRef.current || !callIdRef.current || callIdRef.current !== cid) return;
+      pollInFlightRef.current = true;
       try {
         const after = callCursorRef.current || 0;
-        const res = await apiFetch(`/api/calls/poll?call_id=${encodeURIComponent(cid)}&after=${after}`, {}, currentUserId);
+        const res = await apiFetch(
+          `/api/calls/poll?call_id=${encodeURIComponent(cid)}&after=${after}`,
+          {},
+          currentUserId
+        );
         const events = Array.isArray(res?.events) ? res.events : [];
         const cursor = Number(res?.cursor ?? after);
-        if (Number.isFinite(cursor)) {
+        if (Number.isFinite(cursor) && cursor > callCursorRef.current) {
           callCursorRef.current = cursor;
           setCallCursor(cursor);
         }
-        for (const ev of events) await handleCallEvent(ev);
-      } catch {}
-    }, 900);
+
+        for (const ev of events) {
+          const evId = Number(ev?.id || 0);
+          if (evId > 0) {
+            if (processedSignalIdsRef.current.has(evId)) continue;
+            processedSignalIdsRef.current.add(evId);
+          }
+          await handleCallEvent(ev);
+        }
+
+        // Sync call termination from server state even if a hangup signal was dropped
+        const serverStatus = String(res?.call_status || "");
+        if (
+          callIdRef.current === cid &&
+          (serverStatus === "ended" || serverStatus === "declined" || serverStatus === "missed")
+        ) {
+          if (serverStatus === "declined" && callInitiatorRef.current === "me") {
+            await logMissedOnce(cid, { mode: callModeRef.current, direction: "outgoing" });
+          }
+          endCall(true);
+        }
+      } catch {} finally {
+        pollInFlightRef.current = false;
+      }
+    };
+
+    tick();
+    callPollRef.current = window.setInterval(tick, 750);
   };
 
   const stopPollingCallEvents = () => {
     if (callPollRef.current) window.clearInterval(callPollRef.current);
     callPollRef.current = null;
+    pollInFlightRef.current = false;
   };
 
-  const makePeerConnection = (cid: string, otherUserId: number, stream: MediaStream) => {
-    const pc = new RTCPeerConnection(getRTCConfiguration());
+  const makePeerConnection = (
+    cid: string,
+    otherUserId: number,
+    stream: MediaStream,
+    rtcConfig: RTCConfiguration
+  ) => {
+    if (peerConnectionRef.current) {
+      try { peerConnectionRef.current.close(); } catch {}
+    }
+
+    const pc = new RTCPeerConnection(rtcConfig);
     peerConnectionRef.current = pc;
     remoteDescSetRef.current = false;
     pendingIceRef.current = [];
+    iceRestartAttemptsRef.current = 0;
+    makingRestartRef.current = false;
+    turnEscalatedRef.current = false;
+    callConnectedAtRef.current = 0;
+    reportedConnectedRef.current = false;
+    lastPathStatsRef.current = null;
+    relayBytesSentRef.current = 0;
+    relayBytesReceivedRef.current = 0;
+
+    const persistentRemote = new MediaStream();
+    remoteStreamRef.current = persistentRemote;
+    setRemoteStream(persistentRemote);
 
     stream.getTracks().forEach((t) => pc.addTrack(t, stream));
+    // Prioritize hardware-accelerated, battery-friendly video codecs (H.264 -> VP8 -> VP9 -> AV1)
+    if (callModeRef.current === "video") {
+      applyPreferredVideoCodecs(pc);
+    }
 
-    pc.ontrack = (e) => { setRemoteStream(e.streams?.[0] || null); };
-    pc.onicecandidate = (e) => {
-      if (!e.candidate) return;
-      if (!otherUserId) return;
-      sendSignal(cid, otherUserId, "ice", e.candidate.toJSON()).catch(() => {});
+    adaptiveControllerRef.current?.stop();
+    const controller = new AdaptiveQualityController({
+      pc,
+      callMode: callModeRef.current,
+      qualityMode: callQualityModeRef.current,
+      camEnabled: stream.getVideoTracks().some((t) => t.enabled),
+      onStatusChange: ({ videoPausedForAudio: paused }) => {
+        setVideoPausedForAudio(paused);
+      },
+    });
+    adaptiveControllerRef.current = controller;
+    setVideoPausedForAudio(false);
+
+    pc.ontrack = (e) => {
+      const target = remoteStreamRef.current || new MediaStream();
+      if (e.streams && e.streams[0]) {
+        e.streams[0].getTracks().forEach((trk) => {
+          if (!target.getTracks().some((existing) => existing.id === trk.id)) {
+            target.addTrack(trk);
+          }
+        });
+      } else if (e.track) {
+        if (!target.getTracks().some((existing) => existing.id === e.track.id)) {
+          target.addTrack(e.track);
+        }
+      }
+      // Create a shallow wrapper reference so React/CallScreen effects re-fire for new tracks
+      remoteStreamRef.current = target;
+      const clonedRef = new MediaStream(target.getTracks());
+      setRemoteStream(clonedRef);
     };
+
+    pc.onicecandidate = (e) => {
+      if (!e.candidate || !otherUserId || !cid) return;
+      sendSignal(cid, otherUserId, "ice", e.candidate.toJSON(), 1).catch(() => {});
+    };
+
+    const handleConnected = () => {
+      clearDisconnectGrace();
+      clearDirectConnectTimer();
+      clearOutgoingTimeout();
+      stopRingtone();
+      if (!callConnectedAtRef.current) {
+        callConnectedAtRef.current = Date.now();
+      }
+      setCallErrorText(null);
+      setCallPhase("active");
+      startCallTimer();
+      startStatsMonitor(cid, pc);
+      adaptiveControllerRef.current?.start().catch(() => {});
+    };
+
+    const handleTransientDisconnect = () => {
+      if (callPhaseRef.current === "ended") return;
+      clearDisconnectGrace();
+      if (callPhaseRef.current === "active") {
+        setCallPhase("reconnecting");
+      }
+      disconnectGraceRef.current = window.setTimeout(() => {
+        if (!peerConnectionRef.current || peerConnectionRef.current !== pc) return;
+        const st = pc.connectionState;
+        const ist = pc.iceConnectionState;
+        if (st === "disconnected" || st === "failed" || ist === "disconnected" || ist === "failed") {
+          // If direct path never recovered, escalate to TURN on fallback attempt
+          const shouldEscalate = !turnEscalatedRef.current && iceRestartAttemptsRef.current >= 1;
+          attemptIceRestart(cid, otherUserId, pc, shouldEscalate);
+        }
+      }, 3500);
+    };
+
+    const handleFailed = () => {
+      clearDisconnectGrace();
+      clearDirectConnectTimer();
+      if (callPhaseRef.current === "ended") return;
+      if (!turnEscalatedRef.current) {
+        // Direct P2P failed: automatically fall back to Cloudflare TURN
+        attemptIceRestart(cid, otherUserId, pc, true);
+      } else if (iceRestartAttemptsRef.current < 3) {
+        attemptIceRestart(cid, otherUserId, pc, true);
+      } else {
+        setCallErrorText("Could not connect between devices. Please try again.");
+        window.setTimeout(() => endCall(true), 1500);
+      }
+    };
+
     pc.onconnectionstatechange = () => {
       const st = pc.connectionState;
-      if (st === "connected") { clearDisconnectGrace(); stopRingtone(); setCallPhase("active"); startCallTimer(); }
-      if (st === "disconnected") {
+      if (st === "connected") handleConnected();
+      else if (st === "disconnected") handleTransientDisconnect();
+      else if (st === "failed") handleFailed();
+      else if (st === "closed") {
         clearDisconnectGrace();
-        disconnectGraceRef.current = window.setTimeout(() => {
-          const now = pc.connectionState;
-          if (now === "disconnected" || now === "failed" || now === "closed") endCall(true);
-        }, 6000);
+        clearDirectConnectTimer();
+        clearStatsMonitor();
+        if (callPhaseRef.current !== "ended") endCall(true);
       }
-      if (st === "failed" || st === "closed") { clearDisconnectGrace(); endCall(true); }
     };
+
     pc.oniceconnectionstatechange = () => {
       const st = pc.iceConnectionState;
-      if (st === "connected" || st === "completed") { clearDisconnectGrace(); stopRingtone(); setCallPhase("active"); startCallTimer(); }
-      if (st === "disconnected") {
-        clearDisconnectGrace();
-        disconnectGraceRef.current = window.setTimeout(() => {
-          const now = pc.iceConnectionState;
-          if (now === "disconnected" || now === "failed" || now === "closed") endCall(true);
-        }, 6000);
-      }
-      if (st === "failed" || st === "closed") { clearDisconnectGrace(); endCall(true); }
+      if (st === "connected" || st === "completed") handleConnected();
+      else if (st === "disconnected") handleTransientDisconnect();
+      else if (st === "failed") handleFailed();
     };
 
     return pc;
@@ -1679,43 +2093,124 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ currentUser, recipient, 
     const payload = ev?.payload ?? null;
     const pc = peerConnectionRef.current;
 
-    if (type === "accept") { setCallPhase("connecting"); return; }
+    if (type === "accept") {
+      clearOutgoingTimeout();
+      stopRingtone();
+      if (callPhaseRef.current === "outgoing") {
+        setCallPhase("connecting");
+      }
+      return;
+    }
+
     if (type === "decline") {
       callEndReasonRef.current = "declined";
-      if (callIdRef.current) await logMissedOnce(callIdRef.current, { mode: callMode, direction: "outgoing" });
-      stopRingtone(); setCallOpen(false); setCallPhase("ended"); endCall(true);
-      return;
-    }
-    if (type === "hangup") { stopRingtone(); endCall(true); return; }
-    if (!pc) return;
-
-    if (type === "offer") {
-      const otherId = safeNum(callPeerIdRef.current) || safeNum(incomingPopupRef.current?.caller_id) || safeNum(incomingPopupRef.current?.callee_id) || 0;
-      const cid = String(callIdRef.current || incomingPopupRef.current?.id || "");
-      if (!cid || !otherId) return;
-      await pc.setRemoteDescription(new RTCSessionDescription(payload));
-      remoteDescSetRef.current = true;
-      await flushPendingIce(pc);
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      await sendSignal(cid, otherId, "answer", answer);
-      setCallPhase("connecting");
-      return;
-    }
-
-    if (type === "answer") {
-      if (!pc.currentRemoteDescription) {
-        await pc.setRemoteDescription(new RTCSessionDescription(payload));
-        remoteDescSetRef.current = true;
+      setCallErrorText("Call declined");
+      if (callIdRef.current) {
+        await logMissedOnce(callIdRef.current, { mode: callModeRef.current, direction: "outgoing" });
       }
-      await flushPendingIce(pc);
-      setCallPhase("connecting");
+      stopRingtone();
+      window.setTimeout(() => endCall(true), 600);
       return;
     }
 
-    if (type === "ice") {
-      if (!remoteDescSetRef.current) { pendingIceRef.current.push(payload); return; }
-      try { await pc.addIceCandidate(new RTCIceCandidate(payload)); } catch {}
+    if (type === "hangup") {
+      stopRingtone();
+      endCall(true);
+      return;
+    }
+
+    if (!pc || pc.signalingState === "closed") return;
+
+    const otherId =
+      safeNum(callPeerIdRef.current) ||
+      safeNum(incomingPopupRef.current?.caller_id) ||
+      safeNum(incomingPopupRef.current?.callee_id) ||
+      0;
+    const cid = String(callIdRef.current || incomingPopupRef.current?.id || "");
+    if (!cid || !otherId) return;
+
+    if (type === "ice_restart") {
+      if (callInitiatorRef.current === "me") {
+        try {
+          if (payload?.escalate_turn && !turnEscalatedRef.current) {
+            await applyTurnConfiguration(cid, pc);
+          }
+          const offer = await pc.createOffer({ iceRestart: true });
+          const localOffer = await applyOptimizedLocalDescription(pc, offer);
+          await sendSignal(
+            cid,
+            otherId,
+            "offer",
+            {
+              type: localOffer.type,
+              sdp: localOffer.sdp,
+              escalate_turn: turnEscalatedRef.current,
+            },
+            2
+          );
+        } catch {}
+      }
+      return;
+    }
+
+    if (type === "offer" && payload) {
+      try {
+        if (payload?.escalate_turn && !turnEscalatedRef.current) {
+          await applyTurnConfiguration(cid, pc);
+        }
+        // Safe rollback if we ever collide during an ICE restart
+        if (pc.signalingState === "have-local-offer") {
+          await pc.setLocalDescription({ type: "rollback" } as RTCSessionDescriptionInit).catch(() => {});
+        }
+        await pc.setRemoteDescription(
+          new RTCSessionDescription({ type: payload.type, sdp: payload.sdp })
+        );
+        remoteDescSetRef.current = true;
+        await flushPendingIce(pc);
+        const answer = await pc.createAnswer();
+        const localAnswer = await applyOptimizedLocalDescription(pc, answer);
+        await sendSignal(cid, otherId, "answer", localAnswer, 2);
+        if (callPhaseRef.current !== "active") {
+          setCallPhase("connecting");
+          if (!turnEscalatedRef.current) {
+            scheduleDirectConnectFallback(cid, otherId, pc);
+          }
+        }
+      } catch (err) {
+        console.warn("Failed to process SDP offer:", err);
+      }
+      return;
+    }
+
+    if (type === "answer" && payload) {
+      try {
+        if (pc.signalingState === "have-local-offer" || !pc.currentRemoteDescription) {
+          await pc.setRemoteDescription(
+            new RTCSessionDescription({ type: payload.type, sdp: payload.sdp })
+          );
+          remoteDescSetRef.current = true;
+          await flushPendingIce(pc);
+        }
+        if (callPhaseRef.current !== "active") {
+          setCallPhase("connecting");
+          if (!turnEscalatedRef.current) {
+            scheduleDirectConnectFallback(cid, otherId, pc);
+          }
+        }
+      } catch (err) {
+        console.warn("Failed to process SDP answer:", err);
+      }
+      return;
+    }
+
+    if (type === "ice" && payload) {
+      if (!remoteDescSetRef.current || !pc.remoteDescription) {
+        pendingIceRef.current.push(payload);
+        return;
+      }
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(payload));
+      } catch {}
     }
   };
 
@@ -1726,12 +2221,12 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ currentUser, recipient, 
     const stopCallPoll = createForegroundPoller(
       async () => {
         try {
-          if (callOpen && callPhase !== "ended") return;
+          if (callOpen && callPhaseRef.current !== "ended") return;
           const res = await apiFetch("/api/calls/incoming", {}, currentUserId);
           const c = res?.call || null;
           if (c?.id && c?.status === "ringing") {
             const cid = String(c.id);
-            if (lastIncomingShownRef.current === cid && callOpen) return;
+            if (lastIncomingShownRef.current === cid) return;
             lastIncomingShownRef.current = cid;
             setIncomingPopup(c);
             const callerId = safeNum(c.caller_id);
@@ -1740,86 +2235,450 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ currentUser, recipient, 
             setCallPeer(callerId, callerName || "User", callerAvatar);
             if (!callerName) fetchUserLite(callerId).then((u) => setCallPeer(callerId, u.name || "User", u.avatar));
             setCallMode(c.call_type === "video" ? "video" : "voice");
+            setCallErrorText(null);
             setCallPhase("incoming");
             setCallOpen(true);
             startRingtone("incoming");
+          } else if (callPhaseRef.current === "incoming" && !c) {
+            // Caller hung up or call expired before answer
+            endCall(true);
           }
         } catch {}
       },
-      () => (callPhase === "incoming" ? 1500 : 5000),
+      () => (callPhaseRef.current === "incoming" ? 1500 : 5000),
       { minGapMs: 1200, runImmediately: false, runOnResume: true }
     );
     return () => stopCallPoll();
-  }, [currentUserId, callOpen, callPhase]);
+  }, [currentUserId, callOpen]);
 
-  const acceptIncomingCall = async () => {
-    const c = incomingPopup;
+  const acceptIncomingCall = async (overrideCall?: any) => {
+    const c = overrideCall || incomingPopupRef.current || incomingPopup;
     if (!c?.id) return;
     const cid = String(c.id);
-    const otherId = safeNum(callPeerIdRef.current) || safeNum(c.caller_id);
+    const otherId = safeNum(c.caller_id) || safeNum(callPeerIdRef.current);
+    if (!otherId) return;
     const mode: "voice" | "video" = c.call_type === "video" ? "video" : "voice";
+
+    endingCallRef.current = false;
+    callInitiatorRef.current = "them";
+    callEndReasonRef.current = "none";
+    processedSignalIdsRef.current = new Set();
+    setIncomingPopup(c);
+    setCallId(cid);
+    callIdRef.current = cid;
+    callCursorRef.current = 0;
+    setCallCursor(0);
+    setCallMode(mode);
+    setCallErrorText(null);
+    setCallPeer(
+      otherId,
+      safeStr(c.caller_name || c.caller_username || recipient?.name || "User"),
+      (c.caller_avatar || c.caller_profile_image_url || (recipient as any)?.profile_image_url || null) as string | null
+    );
+    setCallOpen(true);
+    setCallPhase("connecting");
+    stopRingtone();
+
     try {
-      setCallId(cid); callIdRef.current = cid; callCursorRef.current = 0; setCallCursor(0); setCallMode(mode); setCallPhase("connecting");
-      await sendSignal(cid, otherId, "accept", { ok: true });
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: mode === "video" });
-      setLocalStream(stream); setMicOn(true); setCamOn(mode === "video");
-      makePeerConnection(cid, otherId, stream);
-      stopRingtone();
+      // 1) Fetch ICE config & request media FIRST so PeerConnection is ready immediately
+      const [{ config: rtcConfig }, { stream, videoEnabled }] = await Promise.all([
+        fetchRTCConfiguration(),
+        getCallMediaStream(mode, "user", callQualityModeRef.current),
+      ]);
+
+      setLocalStream(stream);
+      setFacingMode("user");
+      setMicOn(stream.getAudioTracks().length > 0);
+      setCamOn(videoEnabled);
+
+      // 2) Create PeerConnection BEFORE polling so queued SDP offer is handled on arrival
+      makePeerConnection(cid, otherId, stream, rtcConfig);
+
+      // 3) Start polling signals FIRST, then send accept (prevents missed offer race)
       startPollingCallEvents(cid);
-    } catch (e: any) { stopRingtone(); alert(e?.message || "Failed to accept call"); endCall(true); }
+      await sendSignal(cid, otherId, "accept", { ok: true }, 2);
+    } catch (e: any) {
+      stopRingtone();
+      setCallErrorText(e?.message || "Failed to join call");
+      window.setTimeout(() => endCall(true), 1600);
+    }
   };
 
+  // Seamless handoff when user taps Accept on the global incoming call screen in App.tsx
+  useEffect(() => {
+    if (!incomingCallToAnswer?.id) return;
+    const cid = String(incomingCallToAnswer.id);
+    if (autoAnsweredCallIdRef.current === cid) return;
+    autoAnsweredCallIdRef.current = cid;
+    onIncomingCallHandled?.();
+    acceptIncomingCall(incomingCallToAnswer);
+  }, [incomingCallToAnswer]);
+
   const declineIncomingCall = async () => {
-    const c = incomingPopup;
-    if (!c?.id) { stopRingtone(); setCallOpen(false); setIncomingPopup(null); setCallPhase("ended"); return; }
-    const cid = String(c.id); const otherId = safeNum(c.caller_id);
+    const c = incomingPopupRef.current || incomingPopup;
     stopRingtone();
-    try { await sendSignal(cid, otherId, "decline", { reason: "declined" }); } catch {}
-    setIncomingPopup(null); setCallOpen(false); setCallPhase("ended");
+    if (!c?.id) {
+      setCallOpen(false);
+      setIncomingPopup(null);
+      setCallPhase("ended");
+      return;
+    }
+    const cid = String(c.id);
+    const otherId = safeNum(c.caller_id);
+    try {
+      await sendSignal(cid, otherId, "decline", { reason: "declined" }, 1);
+    } catch {}
+    setIncomingPopup(null);
+    setCallOpen(false);
+    setCallPhase("ended");
+    lastIncomingShownRef.current = null;
   };
 
   const startOutgoingCall = async (mode: "voice" | "video") => {
     const otherId = safeNum((recipient as any)?.id);
     if (!otherId) return;
-    callInitiatorRef.current = "me"; callEndReasonRef.current = "none";
-    setCallPeer(otherId, safeStr((recipient as any)?.name || (recipient as any)?.username || "User"), ((recipient as any)?.profile_image_url || null) as string | null);
+
+    endingCallRef.current = false;
+    callInitiatorRef.current = "me";
+    callEndReasonRef.current = "none";
+    processedSignalIdsRef.current = new Set();
+    setCallErrorText(null);
+    setCallMode(mode);
+    setCallPeer(
+      otherId,
+      safeStr((recipient as any)?.name || (recipient as any)?.username || "User"),
+      ((recipient as any)?.profile_image_url || null) as string | null
+    );
+    setCallPhase("outgoing");
+    setCallOpen(true);
+
     try {
-      const created = await apiFetch("/api/calls/create", { method: "POST", body: JSON.stringify({ callee_id: otherId, call_type: mode }) }, currentUserId);
+      // 1) Acquire camera/mic and ICE configuration BEFORE creating the ringing row
+      //    so the callee never answers a call whose offer isn't ready yet.
+      const [{ config: rtcConfig }, { stream, videoEnabled }] = await Promise.all([
+        fetchRTCConfiguration(),
+        getCallMediaStream(mode, "user", callQualityModeRef.current),
+      ]);
+
+      setLocalStream(stream);
+      setFacingMode("user");
+      setMicOn(stream.getAudioTracks().length > 0);
+      setCamOn(videoEnabled);
+
+      // 2) Create call record on server
+      const created = await apiFetch(
+        "/api/calls/create",
+        { method: "POST", body: JSON.stringify({ callee_id: otherId, call_type: mode }) },
+        currentUserId
+      );
       const cid = String(created?.call_id || "");
-      if (!cid) throw new Error("No call_id");
-      setCallId(cid); callIdRef.current = cid; callCursorRef.current = 0; setCallCursor(0);
-      setCallMode(mode); setCallPhase("outgoing"); setCallOpen(true); startRingtone("outgoing");
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: mode === "video" });
-      setLocalStream(stream); setMicOn(true); setCamOn(mode === "video");
-      const pc = makePeerConnection(cid, otherId, stream);
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      await sendSignal(cid, otherId, "offer", offer);
+      if (!cid) throw new Error("Unable to start call right now.");
+
+      setCallId(cid);
+      callIdRef.current = cid;
+      callCursorRef.current = 0;
+      setCallCursor(0);
+
+      // 3) Create PeerConnection, generate SDP offer, optimize Opus audio, send offer with retries
+      const pc = makePeerConnection(cid, otherId, stream, rtcConfig);
+      const offer = await pc.createOffer({
+        offerToReceiveAudio: true,
+        offerToReceiveVideo: mode === "video",
+      });
+      const localOffer = await applyOptimizedLocalDescription(pc, offer);
+      await sendSignal(cid, otherId, "offer", localOffer, 2);
+
+      // 4) Start ringback tone, poll for answer/ICE, and set 45s unanswered timeout
+      startRingtone("outgoing");
       startPollingCallEvents(cid);
-    } catch (e: any) { stopRingtone(); alert(e?.message || "Call failed"); endCall(true); }
+
+      clearOutgoingTimeout();
+      outgoingTimeoutRef.current = window.setTimeout(async () => {
+        if (callIdRef.current === cid && callPhaseRef.current === "outgoing") {
+          setCallErrorText("No answer");
+          await logMissedOnce(cid, { mode, direction: "outgoing" });
+          window.setTimeout(() => endCall(false), 700);
+        }
+      }, 45_000);
+    } catch (e: any) {
+      stopRingtone();
+      setCallErrorText(e?.message || "Call failed");
+      window.setTimeout(() => endCall(true), 1600);
+    }
   };
 
   const endCall = async (silent = false) => {
-    stopRingtone(); stopCallTimer(); stopPollingCallEvents(); clearDisconnectGrace();
+    if (endingCallRef.current) return;
+    endingCallRef.current = true;
+
+    stopRingtone();
+    stopCallTimer();
+    stopPollingCallEvents();
+    adaptiveControllerRef.current?.stop();
+    adaptiveControllerRef.current = null;
+    setVideoPausedForAudio(false);
+    clearDisconnectGrace();
+    clearDirectConnectTimer();
+    clearStatsMonitor();
+    clearNetworkSwitchTimer();
+    clearOutgoingTimeout();
+
     const cid = String(callIdRef.current || incomingPopupRef.current?.id || "");
-    const otherId = safeNum(callPeerIdRef.current) || safeNum(incomingPopupRef.current?.caller_id) || safeNum(incomingPopupRef.current?.callee_id);
-    if (callInitiatorRef.current === "me" && callPhaseRef.current !== "active" && cid) await logMissedOnce(cid, { mode: callMode, direction: "outgoing" });
-    if (!silent && cid && otherId) sendSignal(cid, otherId, "hangup", { ok: true }).catch(() => {});
-    try { peerConnectionRef.current?.close(); } catch {}
+    const otherId =
+      safeNum(callPeerIdRef.current) ||
+      safeNum(incomingPopupRef.current?.caller_id) ||
+      safeNum(incomingPopupRef.current?.callee_id);
+
+    // Report final direct vs TURN usage & byte totals non-blockingly before teardown
+    if (cid && (reportedConnectedRef.current || turnEscalatedRef.current)) {
+      const durationSec = callConnectedAtRef.current
+        ? Math.max(0, Math.round((Date.now() - callConnectedAtRef.current) / 1000))
+        : 0;
+      const latest = lastPathStatsRef.current;
+      reportCallUsage(
+        {
+          call_id: cid,
+          event: "ended",
+          call_mode: callModeRef.current,
+          connection_type: latest?.connectionType || (reportedConnectedRef.current ? "unknown" : "failed"),
+          candidate_type: latest?.candidateType || "unknown",
+          protocol: latest?.protocol || "unknown",
+          turn_fallback_used: turnEscalatedRef.current || latest?.connectionType === "relay",
+          duration_sec: durationSec,
+          bytes_sent: latest?.bytesSent || 0,
+          bytes_received: latest?.bytesReceived || 0,
+          relay_bytes_sent: relayBytesSentRef.current,
+          relay_bytes_received: relayBytesReceivedRef.current,
+          ice_restarts: iceRestartAttemptsRef.current,
+        },
+        currentUserId
+      );
+    }
+
+    if (
+      callInitiatorRef.current === "me" &&
+      callPhaseRef.current !== "active" &&
+      callPhaseRef.current !== "reconnecting" &&
+      cid
+    ) {
+      await logMissedOnce(cid, { mode: callModeRef.current, direction: "outgoing" });
+    }
+
+    if (!silent && cid && otherId) {
+      sendSignal(cid, otherId, "hangup", { ok: true }, 1).catch(() => {});
+    }
+
+    // Immediately stop all sender/local/remote tracks and close PeerConnection
+    // so Cloudflare TURN relay allocations terminate immediately with zero lingering bandwidth.
+    const pc = peerConnectionRef.current;
     peerConnectionRef.current = null;
-    try { localStream?.getTracks().forEach((t) => t.stop()); } catch {}
-    setLocalStream(null); setRemoteStream(null);
-    setIncomingPopup(null); setCallId(null); callIdRef.current = null; callCursorRef.current = 0; setCallCursor(0);
-    setCallPeer(0, "", null); setSwapVideoViews(false); callEndReasonRef.current = "none"; callInitiatorRef.current = "none";
+    if (pc) {
+      try {
+        pc.getSenders().forEach((s) => {
+          try { s.track?.stop(); } catch {}
+        });
+      } catch {}
+      try {
+        pc.getReceivers().forEach((r) => {
+          try { r.track?.stop(); } catch {}
+        });
+      } catch {}
+      try { pc.close(); } catch {}
+    }
+    try { localStreamRef.current?.getTracks().forEach((t) => t.stop()); } catch {}
+    try { remoteStreamRef.current?.getTracks().forEach((t) => t.stop()); } catch {}
+    localStreamRef.current = null;
+    remoteStreamRef.current = null;
+    setLocalStream(null);
+    setRemoteStream(null);
+    setIncomingPopup(null);
+    setCallId(null);
+    callIdRef.current = null;
+    callCursorRef.current = 0;
+    setCallCursor(0);
+    processedSignalIdsRef.current = new Set();
+    turnEscalatedRef.current = false;
+    callConnectedAtRef.current = 0;
+    reportedConnectedRef.current = false;
+    lastPathStatsRef.current = null;
+    relayBytesSentRef.current = 0;
+    relayBytesReceivedRef.current = 0;
+    iceRestartAttemptsRef.current = 0;
+    setCallPeer(0, "", null);
+    setSwapVideoViews(false);
+    setCallErrorText(null);
+    callEndReasonRef.current = "none";
+    callInitiatorRef.current = "none";
     lastIncomingShownRef.current = null;
-    setCallPhase("ended"); setTimeout(() => setCallOpen(false), 150);
+    setCallPhase("ended");
+    setTimeout(() => {
+      setCallOpen(false);
+      endingCallRef.current = false;
+    }, 150);
   };
 
-  const toggleMic = () => { if (localStream) { localStream.getAudioTracks().forEach(track => { track.enabled = !micOn; }); } setMicOn(!micOn); };
-  const toggleCamera = () => { if (localStream) { localStream.getVideoTracks().forEach(track => { track.enabled = !camOn; }); } setCamOn(!camOn); };
-  const toggleSpeaker = () => { setSpeakerOn(!speakerOn); };
-  const switchCamera = async () => { if (!localStream || callMode !== 'video') return; try { const videoTrack = localStream.getVideoTracks()[0]; if (!videoTrack) return; const constraints = videoTrack.getConstraints(); const facingMode = constraints.facingMode === 'user' ? 'environment' : 'user'; const newStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: { facingMode } }); const pc = peerConnectionRef.current; if (pc) { const sender = pc.getSenders().find(s => s.track?.kind === 'video'); if (sender) await sender.replaceTrack(newStream.getVideoTracks()[0]); } localStream.getVideoTracks()[0].stop(); setLocalStream(newStream); } catch (error) { console.error('Failed to switch camera:', error); } };
+  const toggleMic = () => {
+    const stream = localStreamRef.current;
+    const next = !micOn;
+    if (stream) {
+      stream.getAudioTracks().forEach((track) => {
+        track.enabled = next;
+      });
+    }
+    setMicOn(next);
+  };
+
+  const toggleCamera = () => {
+    const stream = localStreamRef.current;
+    const next = !camOn;
+    if (stream) {
+      stream.getVideoTracks().forEach((track) => {
+        track.enabled = next;
+      });
+    }
+    // Setting sender active=false stops video encoding/transmission completely while camera is off
+    adaptiveControllerRef.current?.setCameraEnabled(next).catch(() => {});
+    setCamOn(next);
+  };
+
+  const toggleSpeaker = () => {
+    setSpeakerOn((prev) => !prev);
+  };
+
+  const switchCamera = async () => {
+    const stream = localStreamRef.current;
+    if (!stream || callModeRef.current !== "video") return;
+    const nextFacing: "user" | "environment" = facingMode === "user" ? "environment" : "user";
+    try {
+      // Request ONLY a new video track sized for the user's current quality preference
+      const preferred = getOptimizedVideoConstraints(callQualityModeRef.current, nextFacing)[0] || {
+        facingMode: { ideal: nextFacing },
+        width: { ideal: 640 },
+        height: { ideal: 480 },
+      };
+      const videoStream = await navigator.mediaDevices.getUserMedia({
+        video: preferred,
+        audio: false,
+      });
+      const newTrack = videoStream.getVideoTracks()[0];
+      if (!newTrack) return;
+      newTrack.enabled = camOn;
+
+      const pc = peerConnectionRef.current;
+      if (pc) {
+        const sender = pc.getSenders().find((s) => s.track?.kind === "video");
+        if (sender) await sender.replaceTrack(newTrack);
+        await adaptiveControllerRef.current?.applyCurrent();
+      }
+
+      const oldVideoTracks = stream.getVideoTracks();
+      const keptAudioTracks = stream.getAudioTracks();
+      oldVideoTracks.forEach((t) => t.stop());
+
+      const updated = new MediaStream([...keptAudioTracks, newTrack]);
+      localStreamRef.current = updated;
+      setLocalStream(updated);
+      setFacingMode(nextFacing);
+    } catch (error) {
+      console.warn("Failed to switch camera:", error);
+    }
+  };
+
   const toggleScreenSize = () => { setIsFullScreen(!isFullScreen); };
+
+  // Automatically recover when user switches between Wi-Fi and mobile data mid-call
+  useEffect(() => {
+    const handleNetworkChange = () => {
+      const pc = peerConnectionRef.current;
+      const cid = callIdRef.current;
+      const otherId = safeNum(callPeerIdRef.current);
+      if (!pc || !cid || !otherId) return;
+      if (callPhaseRef.current !== "active" && callPhaseRef.current !== "reconnecting") return;
+      clearNetworkSwitchTimer();
+      networkSwitchTimerRef.current = window.setTimeout(() => {
+        if (peerConnectionRef.current !== pc || callIdRef.current !== cid) return;
+        if (callPhaseRef.current === "ended") return;
+        attemptIceRestart(cid, otherId, pc, turnEscalatedRef.current);
+      }, 1200);
+    };
+
+    const handlePageHide = () => {
+      const pc = peerConnectionRef.current;
+      const cid = callIdRef.current;
+      const otherId = safeNum(callPeerIdRef.current);
+      if (cid && otherId && callPhaseRef.current !== "ended" && currentUserId) {
+        try {
+          fetch("/api/calls/signal", {
+            method: "POST",
+            keepalive: true,
+            headers: {
+              "Content-Type": "application/json",
+              "x-user-id": String(currentUserId),
+            },
+            body: JSON.stringify({
+              call_id: cid,
+              to_user_id: otherId,
+              type: "hangup",
+              payload: { reason: "pagehide" },
+            }),
+          }).catch(() => {});
+        } catch {}
+      }
+      if (cid && (reportedConnectedRef.current || turnEscalatedRef.current) && currentUserId) {
+        const durationSec = callConnectedAtRef.current
+          ? Math.max(0, Math.round((Date.now() - callConnectedAtRef.current) / 1000))
+          : 0;
+        const latest = lastPathStatsRef.current;
+        reportCallUsage(
+          {
+            call_id: cid,
+            event: "ended",
+            call_mode: callModeRef.current,
+            connection_type: latest?.connectionType || "unknown",
+            candidate_type: latest?.candidateType || "unknown",
+            protocol: latest?.protocol || "unknown",
+            turn_fallback_used: turnEscalatedRef.current || latest?.connectionType === "relay",
+            duration_sec: durationSec,
+            bytes_sent: latest?.bytesSent || 0,
+            bytes_received: latest?.bytesReceived || 0,
+            relay_bytes_sent: relayBytesSentRef.current,
+            relay_bytes_received: relayBytesReceivedRef.current,
+            ice_restarts: iceRestartAttemptsRef.current,
+          },
+          currentUserId
+        );
+      }
+      adaptiveControllerRef.current?.stop();
+      adaptiveControllerRef.current = null;
+      if (pc) {
+        try {
+          pc.getSenders().forEach((s) => {
+            try { s.track?.stop(); } catch {}
+          });
+        } catch {}
+        try { pc.close(); } catch {}
+        peerConnectionRef.current = null;
+      }
+      try { localStreamRef.current?.getTracks().forEach((t) => t.stop()); } catch {}
+      try { remoteStreamRef.current?.getTracks().forEach((t) => t.stop()); } catch {}
+    };
+
+    window.addEventListener("online", handleNetworkChange);
+    window.addEventListener("pagehide", handlePageHide);
+    const conn = (navigator as any)?.connection;
+    if (conn && typeof conn.addEventListener === "function") {
+      conn.addEventListener("change", handleNetworkChange);
+    }
+
+    return () => {
+      clearNetworkSwitchTimer();
+      window.removeEventListener("online", handleNetworkChange);
+      window.removeEventListener("pagehide", handlePageHide);
+      if (conn && typeof conn.removeEventListener === "function") {
+        conn.removeEventListener("change", handleNetworkChange);
+      }
+    };
+  }, [currentUserId]);
 
   useEffect(() => {
     return () => {
@@ -1827,9 +2686,33 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ currentUser, recipient, 
       if (waveIntervalRef.current) window.clearInterval(waveIntervalRef.current);
       try { mediaRecorderRef.current?.stop(); audioContextRef.current?.close(); sourceRef.current?.disconnect(); } catch {}
       try { recordStreamRef.current?.getTracks?.().forEach((t) => t.stop()); } catch {}
+      stopRingtone();
+      stopCallTimer();
+      clearDisconnectGrace();
+      clearDirectConnectTimer();
+      clearStatsMonitor();
+      clearNetworkSwitchTimer();
+      clearOutgoingTimeout();
       stopPollingCallEvents();
-      if (peerConnectionRef.current) { peerConnectionRef.current.close(); peerConnectionRef.current = null; }
-      if (localStream) { localStream.getTracks().forEach(t => t.stop()); }
+      adaptiveControllerRef.current?.stop();
+      adaptiveControllerRef.current = null;
+      if (peerConnectionRef.current) {
+        try {
+          peerConnectionRef.current.getSenders().forEach((s) => {
+            try { s.track?.stop(); } catch {}
+          });
+        } catch {}
+        try { peerConnectionRef.current.close(); } catch {}
+        peerConnectionRef.current = null;
+      }
+      if (localStreamRef.current) {
+        try { localStreamRef.current.getTracks().forEach((t) => t.stop()); } catch {}
+        localStreamRef.current = null;
+      }
+      if (remoteStreamRef.current) {
+        try { remoteStreamRef.current.getTracks().forEach((t) => t.stop()); } catch {}
+        remoteStreamRef.current = null;
+      }
     };
   }, []);
 
@@ -2134,13 +3017,54 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ currentUser, recipient, 
             >
               <i className="fas fa-video text-[17px]" />
             </button>
-            <button
-              type="button"
-              className="w-9 h-9 rounded-full flex items-center justify-center hover:bg-[#1A1A1A] active:scale-95 transition-all text-[#0084FF]"
-              aria-label="Info"
-            >
-              <i className="fas fa-circle-info text-[18px]" />
-            </button>
+            <div className="relative">
+              <button
+                type="button"
+                className="w-9 h-9 rounded-full flex items-center justify-center hover:bg-[#1A1A1A] active:scale-95 transition-all text-[#0084FF]"
+                aria-label="Call quality & info"
+                title="Call quality"
+                onClick={() => setShowCallQualityMenu((v) => !v)}
+              >
+                <i className="fas fa-circle-info text-[18px]" />
+              </button>
+              {showCallQualityMenu && (
+                <>
+                  <div
+                    className="fixed inset-0 z-40"
+                    onClick={() => setShowCallQualityMenu(false)}
+                  />
+                  <div className="absolute right-0 mt-2 w-64 z-50 rounded-xl bg-[#1C1D20] border border-white/10 shadow-2xl p-2 text-left">
+                    <div className="px-2.5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-[#8E8E93]">
+                      Call Quality
+                    </div>
+                    {(["auto", "data_saver", "balanced", "high"] as CallQualityMode[]).map((m) => {
+                      const info = CALL_QUALITY_MODE_INFO[m];
+                      const active = callQualityMode === m;
+                      return (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => selectCallQualityMode(m)}
+                          className={`w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 transition-colors ${
+                            active
+                              ? "bg-[#0084FF]/15 text-white"
+                              : "text-[#E4E6EB] hover:bg-white/5"
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-[13px] font-semibold leading-tight">{info.label}</div>
+                            <div className="text-[11px] text-[#8E8E93] mt-0.5 truncate">
+                              {info.description}
+                            </div>
+                          </div>
+                          {active && <i className="fas fa-check text-[#0084FF] text-[12px] shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         </div>
       </div>
@@ -2642,7 +3566,48 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ currentUser, recipient, 
       )}
 
       {/* Call Screen */}
-      <CallScreen open={callOpen} mode={callMode} phase={callPhase} peerName={peerDisplayName} peerAvatar={peerDisplayAvatar} localStream={localStream} remoteStream={remoteStream} micOn={micOn} camOn={camOn} speakerOn={speakerOn} swapped={swapVideoViews} onSwap={() => setSwapVideoViews((v) => !v)} isFullScreen={isFullScreen} onToggleScreen={toggleScreenSize} subtitle={callPhase === "active" ? formatCallTime(callSeconds) : callPhase === "connecting" ? "Connecting..." : callPhase === "outgoing" ? "Calling..." : callPhase === "incoming" ? "Incoming call..." : ""} onHangup={() => endCall(false)} onAccept={acceptIncomingCall} onDecline={declineIncomingCall} onToggleMic={toggleMic} onToggleCam={toggleCamera} onToggleSpeaker={toggleSpeaker} onFlipCamera={switchCamera} />
+      <CallScreen
+        open={callOpen}
+        mode={callMode}
+        phase={callPhase}
+        peerName={peerDisplayName}
+        peerAvatar={peerDisplayAvatar}
+        localStream={localStream}
+        remoteStream={remoteStream}
+        micOn={micOn}
+        camOn={camOn}
+        speakerOn={speakerOn}
+        mirrorLocal={facingMode === "user"}
+        swapped={swapVideoViews}
+        onSwap={() => setSwapVideoViews((v) => !v)}
+        isFullScreen={isFullScreen}
+        onToggleScreen={toggleScreenSize}
+        errorText={callErrorText}
+        subtitle={
+          callPhase === "active"
+            ? videoPausedForAudio && callMode === "video"
+              ? `${formatCallTime(callSeconds)} · Audio prioritized`
+              : formatCallTime(callSeconds)
+            : callPhase === "reconnecting"
+              ? "Reconnecting…"
+              : callPhase === "connecting"
+                ? "Connecting…"
+                : callPhase === "outgoing"
+                  ? "Calling…"
+                  : callPhase === "incoming"
+                    ? callMode === "video"
+                      ? "Incoming video call…"
+                      : "Incoming voice call…"
+                    : ""
+        }
+        onHangup={() => endCall(false)}
+        onAccept={() => acceptIncomingCall()}
+        onDecline={declineIncomingCall}
+        onToggleMic={toggleMic}
+        onToggleCam={toggleCamera}
+        onToggleSpeaker={toggleSpeaker}
+        onFlipCamera={switchCamera}
+      />
     </div>
   );
 };

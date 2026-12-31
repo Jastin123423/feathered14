@@ -25,6 +25,17 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
   const me = toInt(ctx.request.headers.get("x-user-id"));
   if (!me) return json({ error: "Missing x-user-id" }, 401);
 
+  // Clean up stale ringing calls (> 45s) so ghost call popups disappear automatically
+  await ctx.env.DB.prepare(
+    `UPDATE calls
+     SET status='missed', updated_at=CURRENT_TIMESTAMP
+     WHERE callee_id = ? AND status = 'ringing'
+       AND (strftime('%s','now') - strftime('%s', created_at)) >= 45`
+  )
+    .bind(me)
+    .run()
+    .catch(() => {});
+
   const r = await ctx.env.DB.prepare(
     `
     SELECT
@@ -34,16 +45,14 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       c.call_type,
       c.status,
       c.created_at,
-
-      -- ✅ caller details from users table
       COALESCE(NULLIF(TRIM(u.name), ''), u.username, 'User') AS caller_name,
       u.username AS caller_username,
       u.profile_image_url AS caller_avatar,
       u.profile_image_url AS caller_profile_image_url
-
     FROM calls c
     LEFT JOIN users u ON u.id = c.caller_id
     WHERE c.callee_id = ? AND c.status = 'ringing'
+      AND (strftime('%s','now') - strftime('%s', c.created_at)) < 45
     ORDER BY c.created_at DESC
     LIMIT 1
     `

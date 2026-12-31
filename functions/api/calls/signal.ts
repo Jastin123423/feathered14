@@ -34,12 +34,25 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
   const type = safeStr(body?.type);
   const payload = body?.payload ?? null;
 
-  const allowed = new Set(["offer", "answer", "ice", "accept", "decline", "hangup"]);
+  const allowed = new Set([
+    "offer",
+    "answer",
+    "ice",
+    "accept",
+    "decline",
+    "hangup",
+    "ice_restart",
+  ]);
   if (!call_id || !to_user_id || !allowed.has(type)) {
     return json({ error: "Bad request" }, 400);
   }
 
-  // ✅ Verify call exists and sender is a participant
+  const serializedPayload = payload !== null && payload !== undefined ? JSON.stringify(payload) : null;
+  if (serializedPayload && serializedPayload.length > 65536) {
+    return json({ error: "Signal payload too large" }, 413);
+  }
+
+  // Verify call exists and sender is a participant
   const callRow = await ctx.env.DB.prepare(
     `SELECT caller_id, callee_id, status FROM calls WHERE id=? LIMIT 1`
   )
@@ -60,61 +73,51 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
 
   const status = safeStr(callRow.status);
 
-  // ✅ Block signaling after final states (except hangup)
+  // Block signaling after final states (except hangup)
   if ((status === "ended" || status === "declined" || status === "missed") && type !== "hangup") {
-    return json({ error: "Call already ended" }, 409);
+    return json({ error: "Call already ended", call_status: status }, 409);
   }
 
-  // ✅ Enforce sensible transitions
-  // - accept/decline only valid while ringing
-  if ((type === "accept" || type === "decline") && status !== "ringing") {
-    return json({ error: "Call is not ringing" }, 409);
+  // Decline only makes sense while ringing
+  if (type === "decline" && status !== "ringing") {
+    return json({ error: "Call is not ringing", call_status: status }, 409);
   }
 
-  // - offer/answer/ice should not happen after declined/missed/ended (already blocked above),
-  //   but also avoid offer if call is already accepted
-  if (type === "offer" && status !== "ringing") {
-    // allow re-offer only while ringing (helps avoid weird retries after accept)
-    return json({ error: "Cannot offer in this state" }, 409);
+  // Accept is idempotent when already accepted (prevents double-tap errors)
+  if (type === "accept" && status === "accepted") {
+    return json({ ok: true, call_status: "accepted", idempotent: true });
   }
 
-  // Store signal event (always store first for debugging / history)
+  // Allow offer/answer/ice/ice_restart during BOTH 'ringing' and 'accepted'.
+  // This fixes the race where callee clicks Accept before the caller's initial SDP
+  // offer arrives, and enables seamless ICE restart if the network changes mid-call.
+
+  // Store signal event
   await ctx.env.DB.prepare(
     `INSERT INTO call_signals (call_id, from_user_id, to_user_id, type, payload)
      VALUES (?, ?, ?, ?, ?)`
   )
-    .bind(call_id, me, to_user_id, type, payload ? JSON.stringify(payload) : null)
+    .bind(call_id, me, to_user_id, type, serializedPayload)
     .run();
 
-  // ✅ Update call status for key types (state machine)
+  // Update call status for key lifecycle events
   if (type === "accept") {
-    // ringing -> accepted
     await ctx.env.DB.prepare(
       `UPDATE calls SET status='accepted', updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='ringing'`
     )
       .bind(call_id)
       .run();
-  }
-
-  if (type === "decline") {
-    // ringing -> declined
+  } else if (type === "decline") {
     await ctx.env.DB.prepare(
       `UPDATE calls SET status='declined', updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='ringing'`
     )
       .bind(call_id)
       .run();
-  }
-
-  if (type === "hangup") {
-    // ✅ IMPORTANT FIX:
-    // - ringing -> missed   (this stops your /incoming from returning it forever)
-    // - accepted -> ended
-    // - anything else -> ended
+  } else if (type === "hangup") {
     await ctx.env.DB.prepare(
       `UPDATE calls
        SET status = CASE
          WHEN status='ringing' THEN 'missed'
-         WHEN status='accepted' THEN 'ended'
          ELSE 'ended'
        END,
        updated_at=CURRENT_TIMESTAMP
