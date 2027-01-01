@@ -3,12 +3,14 @@
 -- Safe to run multiple times (uses IF NOT EXISTS).
 -- Also auto-initialized lazily at runtime by functions/utils/_liveSchema.ts.
 
--- 1) Live broadcast sessions
+-- 1) Live broadcast sessions (linked to a normal posts row via post_id)
 CREATE TABLE IF NOT EXISTS live_streams (
   id TEXT PRIMARY KEY,
   host_id INTEGER NOT NULL,
+  post_id INTEGER,
   title TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'live' CHECK(status IN ('live', 'ended')),
+  thumbnail_url TEXT,
   recording_url TEXT,
   peak_viewers INTEGER NOT NULL DEFAULT 0,
   likes_count INTEGER NOT NULL DEFAULT 0,
@@ -73,6 +75,9 @@ CREATE INDEX IF NOT EXISTS idx_live_streams_status
 
 CREATE INDEX IF NOT EXISTS idx_live_streams_host_status
   ON live_streams (host_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_live_streams_post_id
+  ON live_streams (post_id);
 
 CREATE INDEX IF NOT EXISTS idx_live_viewers_active
   ON live_viewers (stream_id, is_kicked, last_seen);

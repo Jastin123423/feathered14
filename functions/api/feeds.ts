@@ -1,6 +1,7 @@
 import type { PagesFunction } from "@cloudflare/workers-types";
 import { jsonWithETag, withCacheCorsHeaders } from "../utils/_httpCache";
 import { extractLinkPreviewFromRow, isNonMediaMetaItem } from "../utils/_linkPreviewDb";
+import { attachLiveMetadataToItems } from "../utils/_liveSchema";
 
 type Env = { DB: D1Database };
 
@@ -3761,6 +3762,11 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
       hasMore = !!more;
     }
 
+    const feedWithLive = await attachLiveMetadataToItems(env.DB, ordered, {
+      includeActiveStreams: !cursor,
+      pinActiveOnTop: false,
+    });
+
     const payload = {
       success: true,
       userId,
@@ -3768,7 +3774,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
       cursor: cursor ?? null,
       nextCursor,
       hasMore,
-      feed: ordered,
+      feed: feedWithLive,
       products,
     };
 

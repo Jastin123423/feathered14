@@ -2,6 +2,7 @@
 import type { PagesFunction } from "@cloudflare/workers-types";
 import { jsonWithETag, withCacheCorsHeaders } from "../../utils/_httpCache";
 import { extractLinkPreviewFromRow, isNonMediaMetaItem } from "../../utils/_linkPreviewDb";
+import { attachLiveMetadataToItems } from "../../utils/_liveSchema";
 
 type Env = { DB: D1Database };
 
@@ -1932,6 +1933,12 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
 
     const nextCursor = oldest?.created_at ?? null;
 
+    const postsWithLive = await attachLiveMetadataToItems(env.DB, normalized, {
+      includeActiveStreams: !cursor,
+      hostUserId: userId,
+      pinActiveOnTop: true,
+    });
+
     return jsonWithETag(
       request,
       {
@@ -1942,9 +1949,9 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
         cursor,
         nextCursor,
         hasMore,
-        posts: normalized,
-        data: normalized,
-        results: normalized,
+        posts: postsWithLive,
+        data: postsWithLive,
+        results: postsWithLive,
       },
       cors,
       200

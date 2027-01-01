@@ -7620,7 +7620,7 @@ export const Post = memo(
       !isGroupPost &&
       !isMarketplace &&
       !isSharedPost &&
-      (isVideoPost(p) || (videoMedia.length > 0 && !imageMedia.length) || p.media_type === 'video' || p.type === 'video' || p.type === 'reel' || p.post_type === 'reel' || p.kind === 'reel')
+      (isVideoPost(p) || (videoMedia.length > 0 && !imageMedia.length) || p.media_type === 'video' || p.type === 'video' || p.type === 'live' || p.media_type === 'live' || Boolean((p as any).live_stream_id) || p.type === 'reel' || p.post_type === 'reel' || p.kind === 'reel')
     ) {
       return (
         <div className={exitAnimClass}>

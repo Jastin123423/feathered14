@@ -631,7 +631,7 @@ export const UserProfile: React.FC<UserProfileProps> = ({
 
   // ========== FILTER OUT GROUP POSTS - MOVED UP BEFORE USAGE ==========
   const filteredProfilePosts = useMemo(() => {
-    return (profilePosts || []).filter((p: any) => {
+    const base = (profilePosts || []).filter((p: any) => {
       const meta = p?.meta || {};
       const hasGroup =
         !!p?.group_id ||
@@ -643,7 +643,46 @@ export const UserProfile: React.FC<UserProfileProps> = ({
         meta?.type === 'group_post';
       return !hasGroup;
     });
+    // Keep active live broadcasts pinned on top of all profile posts
+    return [...base].sort((a: any, b: any) => {
+      const aLive = a?.is_live === true || a?.live_status === 'live' ? 1 : 0;
+      const bLive = b?.is_live === true || b?.live_status === 'live' ? 1 : 0;
+      return bLive - aLive;
+    });
   }, [profilePosts]);
+
+  // Update profile live cards in real time when broadcasts end or recordings finish uploading
+  useEffect(() => {
+    const onLiveUpdate = (e: any) => {
+      const d = e?.detail;
+      if (!d) return;
+      setProfilePosts((prev) =>
+        prev.map((p: any) => {
+          const matchSid = Boolean(d.live_stream_id && p?.live_stream_id && String(p.live_stream_id) === String(d.live_stream_id));
+          const matchPid = Boolean(d.post_id && Number(p?.post_id ?? p?.id) === Number(d.post_id));
+          if (!matchSid && !matchPid) return p;
+          const nextRec = d.recording_url ?? p?.recording_url ?? null;
+          const nextStatus = d.live_status ?? p?.live_status;
+          const nextIsLive = nextStatus === 'live';
+          return {
+            ...p,
+            type: 'live',
+            live_stream_id: d.live_stream_id ?? p?.live_stream_id,
+            live_status: nextStatus,
+            is_live: nextIsLive,
+            is_live_replay: !nextIsLive && Boolean(nextRec),
+            viewer_count: typeof d.viewer_count === 'number' ? d.viewer_count : p?.viewer_count,
+            thumbnail_url: d.thumbnail_url ?? p?.thumbnail_url,
+            recording_url: nextRec,
+            video_url: nextRec ?? (nextIsLive ? null : p?.video_url),
+            media_url: nextRec ?? p?.media_url,
+          };
+        })
+      );
+    };
+    window.addEventListener('live-stream-updated', onLiveUpdate);
+    return () => window.removeEventListener('live-stream-updated', onLiveUpdate);
+  }, []);
 
   // ========== FIX 2: GUARDED PROPS SYNC (MERGE SAFELY WITHOUT OVERWRITING) ==========
   useEffect(() => {

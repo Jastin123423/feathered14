@@ -150,9 +150,40 @@ export const InstagramVideoCard: React.FC<InstagramVideoCardProps> = ({
         setLocalPost((prev: any) => ({ ...prev, ...e.detail }));
       }
     };
+    const handleLiveUpdate = (e: any) => {
+      const d = e?.detail;
+      if (!d) return;
+      const mySid = String(localPost?.live_stream_id || post?.live_stream_id || '');
+      const matchBySid = Boolean(mySid && d.live_stream_id && String(d.live_stream_id) === mySid);
+      const matchByPost = Boolean(activePostId > 0 && d.post_id && Number(d.post_id) === activePostId);
+      if (matchBySid || matchByPost) {
+        setLocalPost((prev: any) => {
+          const nextRec = d.recording_url ?? prev?.recording_url ?? null;
+          const nextStatus = d.live_status ?? prev?.live_status;
+          const nextIsLive = nextStatus === 'live';
+          return {
+            ...prev,
+            type: 'live',
+            live_stream_id: d.live_stream_id ?? prev?.live_stream_id,
+            live_status: nextStatus,
+            is_live: nextIsLive,
+            is_live_replay: !nextIsLive && Boolean(nextRec),
+            viewer_count: typeof d.viewer_count === 'number' ? d.viewer_count : prev?.viewer_count,
+            thumbnail_url: d.thumbnail_url ?? prev?.thumbnail_url,
+            recording_url: nextRec,
+            video_url: nextRec ?? (nextIsLive ? null : prev?.video_url),
+            media_url: nextRec ?? prev?.media_url,
+          };
+        });
+      }
+    };
     window.addEventListener('post-updated', handlePostUpdate);
-    return () => window.removeEventListener('post-updated', handlePostUpdate);
-  }, [activePostId]);
+    window.addEventListener('live-stream-updated', handleLiveUpdate);
+    return () => {
+      window.removeEventListener('post-updated', handlePostUpdate);
+      window.removeEventListener('live-stream-updated', handleLiveUpdate);
+    };
+  }, [activePostId, localPost?.live_stream_id, post?.live_stream_id]);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -199,6 +230,25 @@ export const InstagramVideoCard: React.FC<InstagramVideoCardProps> = ({
   const { thumbnailUrl, url720, url1080 } = useMemo(() => {
     return resolveAdaptiveVideoUrls(activePost);
   }, [activePost]);
+
+  // Live broadcast & replay metadata (reuses this exact video card layout)
+  const isLivePost = Boolean(
+    activePost?.type === 'live' ||
+    activePost?.media_type === 'live' ||
+    activePost?.live_stream_id
+  );
+  const isCurrentlyLive = Boolean(
+    isLivePost && (activePost?.live_status === 'live' || activePost?.is_live === true)
+  );
+  const effectiveVideoUrl = url720 || (typeof activePost?.recording_url === 'string' ? activePost.recording_url : '');
+  const isLiveReplay = Boolean(
+    isLivePost && !isCurrentlyLive && (activePost?.is_live_replay || effectiveVideoUrl)
+  );
+  const liveViewerCount = Math.max(0, Number(activePost?.viewer_count || 0));
+  const displayThumbnailUrl =
+    thumbnailUrl ||
+    (typeof activePost?.thumbnail_url === 'string' ? activePost.thumbnail_url : '') ||
+    (isLivePost ? avatarFrom(resolvedAuthor) : '');
 
   const reelId = activePostId;
 
@@ -742,11 +792,21 @@ export const InstagramVideoCard: React.FC<InstagramVideoCardProps> = ({
   const togglePlay = (e?: React.MouseEvent) => {
     e?.stopPropagation();
 
-    // If playback has not started yet, load and play 720p initially
+    // Active live broadcasts open the immersive live viewer instead of inline video or VideoReel
+    if (isCurrentlyLive) {
+      onVideoClick?.(activePost);
+      return;
+    }
+
+    // If ended with no recording ready yet, do not attempt to play a blank video source
+    const targetPlayUrl = url720 || (typeof activePost?.recording_url === 'string' ? activePost.recording_url : '');
+    if (!targetPlayUrl) return;
+
+    // If playback has not started yet, load and play 720p (or replay recording) initially
     if (!hasStartedPlayback || !currentSource) {
       setHasStartedPlayback(true);
       setCurrentQuality('720p');
-      setCurrentSource(url720);
+      setCurrentSource(targetPlayUrl);
       setIsPlaying(true);
       setShowPlayIcon(true);
       setTimeout(() => setShowPlayIcon(false), 700);
@@ -810,6 +870,11 @@ export const InstagramVideoCard: React.FC<InstagramVideoCardProps> = ({
 
   // Handle double tap to like (Instagram iconic feature)
   const handleVideoAreaClick = (e: React.MouseEvent) => {
+    if (isCurrentlyLive) {
+      e.stopPropagation();
+      onVideoClick?.(activePost);
+      return;
+    }
     const now = Date.now();
     if (now - lastTapRef.current < 300) {
       // Double tap!
@@ -1312,14 +1377,18 @@ export const InstagramVideoCard: React.FC<InstagramVideoCardProps> = ({
             </button>
           )}
 
-          {/* Watch in Videos button */}
+          {/* Watch in Videos button (opens Live viewer while currently live) */}
           <button
-            onClick={() => onVideoClick?.(post)}
-            title="Watch in Videos"
-            className="flex items-center gap-1.5 bg-[#1E293B] hover:bg-[#334155] text-[#38BDF8] text-xs font-semibold px-2.5 py-1 rounded-md transition-colors"
+            onClick={() => onVideoClick?.(activePost)}
+            title={isCurrentlyLive ? 'Watch Live' : 'Watch in Videos'}
+            className={`flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-md transition-colors ${
+              isCurrentlyLive
+                ? 'bg-[#EF4444] hover:bg-[#DC2626] text-white'
+                : 'bg-[#1E293B] hover:bg-[#334155] text-[#38BDF8]'
+            }`}
           >
-            <i className="fas fa-play text-[10px]"></i>
-            <span className="hidden xs:inline">Videos</span>
+            <i className={`fas ${isCurrentlyLive ? 'fa-broadcast-tower' : 'fa-play'} text-[10px]`}></i>
+            <span className="hidden xs:inline">{isCurrentlyLive ? 'Live' : 'Videos'}</span>
             <i className="fas fa-chevron-right text-[10px] ml-0.5"></i>
           </button>
 
@@ -1351,7 +1420,7 @@ export const InstagramVideoCard: React.FC<InstagramVideoCardProps> = ({
         onClick={handleVideoAreaClick}
       >
         {/* Lazy-loaded Thumbnail (0 network video bytes while scrolling) */}
-        {thumbnailUrl && (
+        {displayThumbnailUrl && (
           <div
             className={`absolute inset-0 z-0 bg-black flex items-center justify-center transition-opacity duration-300 ${
               hasStartedPlayback && isMediaReady ? 'opacity-0 pointer-events-none' : 'opacity-100'
@@ -1359,10 +1428,11 @@ export const InstagramVideoCard: React.FC<InstagramVideoCardProps> = ({
           >
             {isNearViewport ? (
               <img
-                src={thumbnailUrl}
-                alt="Video preview"
+                src={displayThumbnailUrl}
+                alt={isCurrentlyLive ? 'Live preview' : isLiveReplay ? 'Live replay preview' : 'Video preview'}
                 loading="lazy"
                 decoding="async"
+                referrerPolicy="no-referrer"
                 className="w-full h-full object-cover object-center"
               />
             ) : (
@@ -1409,8 +1479,41 @@ export const InstagramVideoCard: React.FC<InstagramVideoCardProps> = ({
           />
         )}
 
+        {/* LIVE / REPLAY status indicator (top-left over thumbnail) */}
+        {isCurrentlyLive && (
+          <div className="absolute top-3 left-3 z-20 flex items-center gap-1.5 pointer-events-none">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#EF4444] text-white text-[11px] font-extrabold tracking-wide shadow-md">
+              <span className="w-1.5 h-1.5 rounded-full bg-white" />
+              LIVE
+            </span>
+            {liveViewerCount > 0 && (
+              <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-black/65 backdrop-blur-md text-white text-[11px] font-semibold tabular-nums shadow-md">
+                <i className="fas fa-eye text-[10px] text-white/85" />
+                {formatCount(liveViewerCount)}
+              </span>
+            )}
+          </div>
+        )}
+
+        {isLiveReplay && !hasStartedPlayback && (
+          <div className="absolute top-3 left-3 z-20 pointer-events-none">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-black/70 backdrop-blur-md text-white text-[11px] font-bold tracking-wide shadow-md">
+              <i className="fas fa-history text-[10px] text-[#38BDF8]" />
+              REPLAY
+            </span>
+          </div>
+        )}
+
+        {isLivePost && !isCurrentlyLive && !isLiveReplay && (
+          <div className="absolute top-3 left-3 z-20 pointer-events-none">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-black/70 backdrop-blur-md text-white/85 text-[11px] font-semibold tracking-wide shadow-md">
+              Live ended
+            </span>
+          </div>
+        )}
+
         {/* Manual 720p / 1080p HD Quality Toggle (preserves currentTime, falls back to 720p on error) */}
-        {hasStartedPlayback && url1080 && url720 && url1080 !== url720 && (
+        {!isCurrentlyLive && hasStartedPlayback && url1080 && url720 && url1080 !== url720 && (
           <button
             type="button"
             onClick={handleToggleQuality}
@@ -1434,30 +1537,32 @@ export const InstagramVideoCard: React.FC<InstagramVideoCardProps> = ({
           </div>
         )}
 
-        {/* Play Icon when paused (e.g., in feed when autoplay is false) */}
-        {!isPlaying && !showPlayIcon && (
+        {/* Play Icon when paused (or active live broadcast ready to join) */}
+        {(isCurrentlyLive || (!isPlaying && !showPlayIcon && (!isLivePost || isLiveReplay))) && (
           <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-10">
             <div className="w-14 h-14 rounded-full bg-black/60 backdrop-blur-md border border-white/20 flex items-center justify-center text-white text-xl shadow-xl transition-transform active:scale-95">
-              <i className="fas fa-play ml-1 text-[#38BDF8]"></i>
+              <i className={`fas fa-play ml-1 ${isCurrentlyLive ? 'text-white' : 'text-[#38BDF8]'}`}></i>
             </div>
           </div>
         )}
 
-        {/* User Intent: ">" Button on top of every video to open in Videos page starting from this video */}
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            if (onVideoClick) {
-              onVideoClick(post);
-            }
-          }}
-          title="Open in Videos page"
-          aria-label="Open in Videos page"
-          className="absolute top-3 right-3 z-20 flex items-center justify-center w-8 h-8 rounded-full bg-black/65 hover:bg-[#1877F2] text-white border border-white/25 shadow-lg backdrop-blur-md transition-all active:scale-90 group cursor-pointer"
-        >
-          <i className="fas fa-chevron-right text-[13px] ml-0.5 group-hover:translate-x-0.5 transition-transform"></i>
-        </button>
+        {/* User Intent: ">" Button on top of every video to open in Videos page (or Live viewer while live) */}
+        {!isCurrentlyLive && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (onVideoClick) {
+                onVideoClick(activePost);
+              }
+            }}
+            title="Open in Videos page"
+            aria-label="Open in Videos page"
+            className="absolute top-3 right-3 z-20 flex items-center justify-center w-8 h-8 rounded-full bg-black/65 hover:bg-[#1877F2] text-white border border-white/25 shadow-lg backdrop-blur-md transition-all active:scale-90 group cursor-pointer"
+          >
+            <i className="fas fa-chevron-right text-[13px] ml-0.5 group-hover:translate-x-0.5 transition-transform"></i>
+          </button>
+        )}
 
         {/* Double-tap Heart Burst Animation */}
         {showHeartBurst && (
@@ -1486,13 +1591,15 @@ export const InstagramVideoCard: React.FC<InstagramVideoCardProps> = ({
           <i className={`fas fa-${isMuted ? 'volume-mute' : 'volume-up'} text-xs`}></i>
         </button>
 
-        {/* Instagram Scrubber Progress Bar */}
-        <div className="absolute bottom-0 left-0 right-0 h-[3px] bg-white/20 z-10">
-          <div
-            className="h-full bg-[#1877F2] transition-[width] duration-100 ease-linear"
-            style={{ width: `${progress}%` }}
-          />
-        </div>
+        {/* Instagram Scrubber Progress Bar (hidden while live) */}
+        {!isCurrentlyLive && (
+          <div className="absolute bottom-0 left-0 right-0 h-[3px] bg-white/20 z-10">
+            <div
+              className="h-full bg-[#1877F2] transition-[width] duration-100 ease-linear"
+              style={{ width: `${progress}%` }}
+            />
+          </div>
+        )}
       </div>
 
       {/* SPONSORED CTA ACTION BAR - Instagram Ads Style */}

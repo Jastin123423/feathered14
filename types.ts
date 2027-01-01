@@ -287,7 +287,18 @@ export interface Post {
   category?: string;
   tags?: string[];
 
-  type: 'text' | 'image' | 'video' | 'event' | 'product' | 'audio' | 'post';
+  type: 'text' | 'image' | 'video' | 'live' | 'event' | 'product' | 'audio' | 'post';
+
+  // Optional live-stream metadata when type === 'live'
+  live_stream_id?: string | null;
+  live_status?: 'live' | 'ended' | null;
+  is_live?: boolean;
+  is_live_replay?: boolean;
+  viewer_count?: number;
+  peak_viewers?: number;
+  recording_url?: string | null;
+  thumbnail_url?: string | null;
+  thumbnail?: string | null;
 
   // backend can return lowercase variants
   visibility: 'Public' | 'Friends' | 'Only Me' | 'public' | 'friends' | 'only_me';

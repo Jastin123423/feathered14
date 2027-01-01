@@ -7,6 +7,7 @@ import {
   buildLiveCors,
   countActiveViewers,
   ensureLiveSchema,
+  isSafeHttpMediaUrl,
   safeInt,
   safeStr,
 } from "../../utils/_liveSchema";
@@ -35,7 +36,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
 
   const row = await ctx.env.DB.prepare(
     `SELECT
-      ls.id, ls.host_id, ls.title, ls.status, ls.recording_url,
+      ls.id, ls.host_id, ls.post_id, ls.title, ls.status, ls.thumbnail_url, ls.recording_url,
       ls.peak_viewers, ls.likes_count, ls.started_at, ls.ended_at, ls.updated_at,
       COALESCE(NULLIF(TRIM(u.name), ''), u.username, 'Creator') AS host_name,
       u.username AS host_username,
@@ -117,16 +118,50 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
 
   const body: any = await ctx.request.json().catch(() => ({}));
 
+  const linkedPostId = safeInt(row.post_id, 0);
+
   if (ctx.request.method === "PATCH") {
-    if (typeof body?.title === "string") {
-      const nextTitle = body.title.trim().slice(0, 120);
+    const nextTitle = typeof body?.title === "string" ? body.title.trim().slice(0, 120) : null;
+    const nextThumb = isSafeHttpMediaUrl(body?.thumbnail_url);
+
+    if (nextTitle !== null || nextThumb !== null) {
       await ctx.env.DB.prepare(
-        `UPDATE live_streams SET title = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+        `UPDATE live_streams
+         SET title = COALESCE(?, title),
+             thumbnail_url = COALESCE(?, thumbnail_url),
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`
       )
-        .bind(nextTitle, streamId)
+        .bind(nextTitle, nextThumb, streamId)
         .run();
-      return json({ ok: true, title: nextTitle });
+
+      if (linkedPostId > 0) {
+        if (nextTitle !== null) {
+          await ctx.env.DB.prepare(`UPDATE posts SET content = ? WHERE id = ? AND user_id = ?`)
+            .bind(nextTitle || null, linkedPostId, hostId)
+            .run()
+            .catch(() => {});
+        }
+        if (nextThumb !== null && !row.recording_url) {
+          const metaJson = JSON.stringify([
+            { type: "live", thumb: nextThumb, live_stream_id: streamId },
+          ]);
+          await ctx.env.DB.prepare(
+            `UPDATE posts SET media_url = ?, media_urls = ?, media_meta = ? WHERE id = ? AND user_id = ?`
+          )
+            .bind(nextThumb, JSON.stringify([nextThumb]), metaJson, linkedPostId, hostId)
+            .run()
+            .catch(() => {});
+        }
+      }
+
+      return json({
+        ok: true,
+        ...(nextTitle !== null ? { title: nextTitle } : {}),
+        ...(nextThumb !== null ? { thumbnail_url: nextThumb } : {}),
+      });
     }
+
     await ctx.env.DB.prepare(
       `UPDATE live_streams SET updated_at = CURRENT_TIMESTAMP WHERE id = ?`
     )
@@ -137,8 +172,26 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
 
   if (ctx.request.method === "POST") {
     const action = safeStr(body?.action).toLowerCase();
-    const rawRecUrl = safeStr(body?.recording_url).trim();
-    const safeRecUrl = /^https?:\/\//i.test(rawRecUrl) ? rawRecUrl.slice(0, 1024) : null;
+    const safeRecUrl = isSafeHttpMediaUrl(body?.recording_url);
+
+    const syncRecordingToPost = async (recUrl: string) => {
+      if (linkedPostId <= 0) return;
+      const thumb =
+        isSafeHttpMediaUrl(row.thumbnail_url) ||
+        isSafeHttpMediaUrl(row.host_avatar) ||
+        null;
+      const metaJson = JSON.stringify([
+        { type: "video", thumb, feed: recUrl, full: recUrl, live_stream_id: streamId },
+      ]);
+      await ctx.env.DB.prepare(
+        `UPDATE posts
+         SET media_url = ?, media_urls = ?, media_types = ?, media_meta = ?
+         WHERE id = ? AND user_id = ?`
+      )
+        .bind(recUrl, JSON.stringify([recUrl]), JSON.stringify(["video/webm"]), metaJson, linkedPostId, hostId)
+        .run()
+        .catch(() => {});
+    };
 
     if (action === "save_recording" && safeRecUrl) {
       await ctx.env.DB.prepare(
@@ -146,7 +199,8 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       )
         .bind(safeRecUrl, streamId)
         .run();
-      return json({ ok: true, recording_url: safeRecUrl });
+      await syncRecordingToPost(safeRecUrl);
+      return json({ ok: true, recording_url: safeRecUrl, post_id: linkedPostId || null });
     }
 
     if (action === "end") {
@@ -160,6 +214,10 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       )
         .bind(safeRecUrl, streamId)
         .run();
+
+      if (safeRecUrl) {
+        await syncRecordingToPost(safeRecUrl);
+      }
 
       // Remove transient WebRTC signaling payloads once the broadcast ends
       await ctx.env.DB.prepare(`DELETE FROM live_signals WHERE stream_id = ?`)
@@ -175,7 +233,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         .catch(() => null);
 
       const summary = await ctx.env.DB.prepare(
-        `SELECT id, title, status, peak_viewers, likes_count, recording_url, started_at, ended_at
+        `SELECT id, post_id, title, status, peak_viewers, likes_count, thumbnail_url, recording_url, started_at, ended_at
          FROM live_streams WHERE id = ? LIMIT 1`
       )
         .bind(streamId)
@@ -195,14 +253,23 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
   }
 
   if (ctx.request.method === "DELETE") {
-    await ctx.env.DB.batch([
+    const stmts: D1PreparedStatement[] = [
       ctx.env.DB.prepare(`DELETE FROM live_signals WHERE stream_id = ?`).bind(streamId),
       ctx.env.DB.prepare(`DELETE FROM live_reactions WHERE stream_id = ?`).bind(streamId),
       ctx.env.DB.prepare(`DELETE FROM live_comments WHERE stream_id = ?`).bind(streamId),
       ctx.env.DB.prepare(`DELETE FROM live_moderators WHERE stream_id = ?`).bind(streamId),
       ctx.env.DB.prepare(`DELETE FROM live_viewers WHERE stream_id = ?`).bind(streamId),
       ctx.env.DB.prepare(`DELETE FROM live_streams WHERE id = ?`).bind(streamId),
-    ]);
+    ];
+    if (linkedPostId > 0) {
+      stmts.push(
+        ctx.env.DB.prepare(`UPDATE posts SET is_deleted = 1 WHERE id = ? AND user_id = ?`).bind(
+          linkedPostId,
+          hostId
+        )
+      );
+    }
+    await ctx.env.DB.batch(stmts);
     return json({ ok: true, deleted_id: streamId });
   }
 

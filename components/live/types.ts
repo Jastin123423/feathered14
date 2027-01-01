@@ -13,8 +13,10 @@ export const LIVE_REACTIONS: { emoji: LiveReactionEmoji; label: string }[] = [
 export type LiveStreamSummary = {
   id: string;
   host_id: number;
+  post_id?: number | null;
   title: string;
   status: "live" | "ended";
+  thumbnail_url?: string | null;
   recording_url?: string | null;
   viewer_count: number;
   peak_viewers: number;

@@ -156,6 +156,39 @@ function safeTimestampMs(raw?: string | null): number {
   return Number.isFinite(ms) ? ms : Date.now();
 }
 
+// Accepts flat ({ type, sdp }) or wrapped ({ sdp: { type, sdp } }) descriptions
+// and lowercases Android-style uppercase SDP types ("OFFER" / "ANSWER").
+function normalizeSdpInit(payload: any, fallbackType: RTCSdpType): RTCSessionDescriptionInit | null {
+  if (!payload || typeof payload !== "object") return null;
+  const candidate =
+    payload.sdp && typeof payload.sdp === "object" ? payload.sdp : payload;
+  const sdp = typeof candidate?.sdp === "string" ? candidate.sdp : "";
+  if (!sdp) return null;
+  const rawType = String(candidate?.type || payload?.type || fallbackType).toLowerCase();
+  const type: RTCSdpType =
+    rawType === "offer" || rawType === "answer" || rawType === "pranswer" || rawType === "rollback"
+      ? (rawType as RTCSdpType)
+      : fallbackType;
+  return { type, sdp };
+}
+
+// Accepts standard WebRTC ICE JSON as well as native field aliases (sdp / sdpMLineIndex).
+function normalizeIceInit(payload: any): RTCIceCandidateInit | null {
+  if (!payload || typeof payload !== "object") return null;
+  const candidate =
+    typeof payload.candidate === "string"
+      ? payload.candidate
+      : typeof payload.sdp === "string"
+        ? payload.sdp
+        : "";
+  if (!candidate) return null;
+  const sdpMid = typeof payload.sdpMid === "string" ? payload.sdpMid : null;
+  const rawIdx = payload.sdpMLineIndex;
+  const sdpMLineIndex =
+    typeof rawIdx === "number" && Number.isFinite(rawIdx) ? rawIdx : null;
+  return { candidate, sdpMid, sdpMLineIndex };
+}
+
 export const LiveStreamModal: React.FC<Props> = ({
   open,
   mode,
@@ -517,8 +550,8 @@ export const LiveStreamModal: React.FC<Props> = ({
   const handleViewerOffer = useCallback(
     async (fromHostId: number, payload: any) => {
       const sid = streamIdRef.current;
-      const remoteDesc = payload?.sdp || payload;
-      if (!sid || !remoteDesc?.sdp || !remoteDesc?.type) return;
+      const remoteDesc = normalizeSdpInit(payload, "offer");
+      if (!sid || !remoteDesc) return;
 
       const wantsTurn = Boolean(payload?.escalate_turn) || viewerTurnEscalatedRef.current;
       if (payload?.escalate_turn) viewerTurnEscalatedRef.current = true;
@@ -638,24 +671,28 @@ export const LiveStreamModal: React.FC<Props> = ({
           if (type === "join_request") {
             const retryTurn = payload?.reason === "turn_retry" || hostTurnEscalatedRef.current.has(fromId);
             await createHostOfferForViewer(fromId, retryTurn);
-          } else if (type === "answer" && payload?.sdp) {
+          } else if (type === "answer") {
+            const remoteAnswer = normalizeSdpInit(payload, "answer");
             const pc = hostPeersRef.current.get(fromId);
-            if (pc && pc.signalingState === "have-local-offer") {
-              await pc.setRemoteDescription(new RTCSessionDescription(payload)).catch(() => {});
+            if (remoteAnswer && pc && pc.signalingState === "have-local-offer") {
+              await pc.setRemoteDescription(new RTCSessionDescription(remoteAnswer)).catch(() => {});
               const q = hostIceQueuesRef.current.get(fromId) || [];
               hostIceQueuesRef.current.set(fromId, []);
               for (const c of q) {
                 await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
               }
             }
-          } else if (type === "ice" && payload?.candidate) {
+          } else if (type === "ice") {
+            const iceInit = normalizeIceInit(payload);
             const pc = hostPeersRef.current.get(fromId);
-            if (pc && pc.remoteDescription) {
-              await pc.addIceCandidate(new RTCIceCandidate(payload)).catch(() => {});
-            } else {
-              const q = hostIceQueuesRef.current.get(fromId) || [];
-              if (q.length < 40) q.push(payload);
-              hostIceQueuesRef.current.set(fromId, q);
+            if (iceInit) {
+              if (pc && pc.remoteDescription) {
+                await pc.addIceCandidate(new RTCIceCandidate(iceInit)).catch(() => {});
+              } else {
+                const q = hostIceQueuesRef.current.get(fromId) || [];
+                if (q.length < 40) q.push(iceInit);
+                hostIceQueuesRef.current.set(fromId, q);
+              }
             }
           } else if (type === "leave") {
             const pc = hostPeersRef.current.get(fromId);
@@ -670,12 +707,15 @@ export const LiveStreamModal: React.FC<Props> = ({
         } else {
           if (type === "offer") {
             await handleViewerOffer(fromId, payload);
-          } else if (type === "ice" && payload?.candidate) {
-            const pc = viewerPeerRef.current;
-            if (pc && pc.remoteDescription) {
-              await pc.addIceCandidate(new RTCIceCandidate(payload)).catch(() => {});
-            } else if (viewerIceQueueRef.current.length < 40) {
-              viewerIceQueueRef.current.push(payload);
+          } else if (type === "ice") {
+            const iceInit = normalizeIceInit(payload);
+            if (iceInit) {
+              const pc = viewerPeerRef.current;
+              if (pc && pc.remoteDescription) {
+                await pc.addIceCandidate(new RTCIceCandidate(iceInit)).catch(() => {});
+              } else if (viewerIceQueueRef.current.length < 40) {
+                viewerIceQueueRef.current.push(iceInit);
+              }
             }
           }
         }
@@ -1028,6 +1068,19 @@ export const LiveStreamModal: React.FC<Props> = ({
       }
 
       setPhase("live");
+      try {
+        window.dispatchEvent(
+          new CustomEvent("live-stream-updated", {
+            detail: {
+              live_stream_id: created.id,
+              post_id: created.post_id ?? null,
+              live_status: "live",
+              viewer_count: 0,
+              thumbnail_url: created.thumbnail_url ?? null,
+            },
+          })
+        );
+      } catch {}
       showToast("You're live!");
     } catch (err: any) {
       setErrorText(err?.message || "Failed to go live. Please try again.");
@@ -1062,11 +1115,26 @@ export const LiveStreamModal: React.FC<Props> = ({
           throw new Error(data?.error || "Upload failed");
         }
 
-        await fetch(resolveApiUrl(`/api/live/${encodeURIComponent(sid)}`), {
+        const saveRes = await fetch(resolveApiUrl(`/api/live/${encodeURIComponent(sid)}`), {
           method: "POST",
           headers: authHeaders(true),
           body: JSON.stringify({ action: "save_recording", recording_url: url }),
-        }).catch(() => {});
+        }).catch(() => null);
+        const saveData: any = saveRes ? await saveRes.json().catch(() => null) : null;
+
+        try {
+          window.dispatchEvent(
+            new CustomEvent("live-stream-updated", {
+              detail: {
+                live_stream_id: sid,
+                post_id: saveData?.post_id ?? stream?.post_id ?? null,
+                live_status: "ended",
+                recording_url: url,
+                viewer_count: 0,
+              },
+            })
+          );
+        } catch {}
 
         if (mountedRef.current) {
           setRecordingUrl(url);
@@ -1145,6 +1213,20 @@ export const LiveStreamModal: React.FC<Props> = ({
 
     setEndedSummary(finalSummary);
     setPhase("ended");
+    if (sid) {
+      try {
+        window.dispatchEvent(
+          new CustomEvent("live-stream-updated", {
+            detail: {
+              live_stream_id: sid,
+              post_id: stream?.post_id ?? null,
+              live_status: "ended",
+              viewer_count: 0,
+            },
+          })
+        );
+      } catch {}
+    }
     onStreamEnded?.();
 
     if (sid && recordedBlob && recordedBlob.size > 1024) {

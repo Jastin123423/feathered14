@@ -2,7 +2,14 @@
 // GET  /api/live/streams — list currently active real live streams
 // POST /api/live/streams — start a new live broadcast (authenticated)
 import type { PagesFunction } from "@cloudflare/workers-types";
-import { buildLiveCors, ensureLiveSchema, safeInt, safeStr } from "../../utils/_liveSchema";
+import {
+  buildLiveCors,
+  ensureLiveSchema,
+  isSafeHttpMediaUrl,
+  safeInt,
+  safeStr,
+} from "../../utils/_liveSchema";
+import { withNewContentId } from "../../utils/ids";
 
 type Env = { DB: D1Database };
 
@@ -54,8 +61,10 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       `SELECT
         ls.id,
         ls.host_id,
+        ls.post_id,
         ls.title,
         ls.status,
+        ls.thumbnail_url,
         ls.recording_url,
         ls.peak_viewers,
         ls.likes_count,
@@ -87,6 +96,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
     const streams = (res.results || []).map((row: any) => ({
       ...row,
       host_verified: Boolean(row.host_verified),
+      thumbnail_url: isSafeHttpMediaUrl(row.thumbnail_url) || isSafeHttpMediaUrl(row.host_avatar) || null,
       viewer_count: wantEnded ? 0 : Math.max(0, safeInt(row.viewer_count, 0)),
     }));
 
@@ -110,6 +120,10 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
 
     const body: any = await ctx.request.json().catch(() => ({}));
     const title = safeStr(body?.title).trim().slice(0, 120);
+    const thumbnailUrl =
+      isSafeHttpMediaUrl(body?.thumbnail_url) ||
+      isSafeHttpMediaUrl(userRow.profile_image_url) ||
+      null;
 
     // End any previous active live stream from this same host
     await ctx.env.DB.prepare(
@@ -122,18 +136,57 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       .catch(() => {});
 
     const id = newStreamId();
+
+    // Create a linked normal posts row so reactions, Discuss, and Share work natively
+    // on the feed and profile cards with zero custom card logic.
+    let postId: number | null = null;
+    try {
+      const mediaMetaJson = JSON.stringify([
+        { type: "live", thumb: thumbnailUrl, live_stream_id: id },
+      ]);
+      const mediaUrlsJson = JSON.stringify(thumbnailUrl ? [thumbnailUrl] : []);
+      const mediaTypesJson = JSON.stringify(thumbnailUrl ? ["image/jpeg"] : []);
+      const { id: allocatedId } = await withNewContentId(async (pid) => {
+        return await ctx.env.DB.prepare(
+          `INSERT INTO posts
+             (id, user_id, content, media_url, media_type, media_urls, media_types, media_meta, visibility)
+           VALUES (?, ?, ?, ?, 'live', ?, ?, ?, 'public')`
+        )
+          .bind(pid, me, title || null, thumbnailUrl, mediaUrlsJson, mediaTypesJson, mediaMetaJson)
+          .run();
+      });
+      postId = allocatedId;
+    } catch {
+      try {
+        const { id: allocatedId } = await withNewContentId(async (pid) => {
+          return await ctx.env.DB.prepare(
+            `INSERT INTO posts (id, user_id, content, media_url, media_type)
+             VALUES (?, ?, ?, ?, 'live')`
+          )
+            .bind(pid, me, title || null, thumbnailUrl)
+            .run();
+        });
+        postId = allocatedId;
+      } catch {
+        postId = null;
+      }
+    }
+
     await ctx.env.DB.prepare(
-      `INSERT INTO live_streams (id, host_id, title, status, peak_viewers, likes_count)
-       VALUES (?, ?, ?, 'live', 0, 0)`
+      `INSERT INTO live_streams (id, host_id, post_id, title, status, thumbnail_url, peak_viewers, likes_count)
+       VALUES (?, ?, ?, ?, 'live', ?, 0, 0)`
     )
-      .bind(id, me, title)
+      .bind(id, me, postId, title, thumbnailUrl)
       .run();
 
     const stream = {
       id,
       host_id: me,
+      post_id: postId,
       title,
       status: "live",
+      thumbnail_url: thumbnailUrl,
+      recording_url: null,
       viewer_count: 0,
       peak_viewers: 0,
       likes_count: 0,

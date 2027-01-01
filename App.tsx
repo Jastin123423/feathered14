@@ -1074,12 +1074,16 @@ const normalizePost = (p: any): PostType => {
   const videoUrl = p?.video_url ?? p?.videoUrl ?? p?.video ?? videoFromMedia ?? null;
   const feedUrl = p?.feed_url ?? p?.feedUrl ?? null;
   const mediaUrl = p?.media_url ?? p?.mediaUrl ?? videoUrl ?? feedUrl ?? (mediaUrls[0] ?? null);
+  const isLive =
+    p?.type === 'live' ||
+    p?.media_type === 'live' ||
+    Boolean(p?.live_stream_id);
   const isVideo =
     p?.media_type === 'video' ||
     p?.type === 'video' ||
     Boolean(videoUrl) ||
     (typeof mediaUrl === 'string' && /\.(mp4|webm|mov|m4v)(\?|$)/i.test(mediaUrl));
-  const mediaType = isVideo ? 'video' : (p?.media_type ?? p?.mediaType ?? (mediaTypes[0] ?? null));
+  const mediaType = isLive && !videoUrl ? 'live' : isVideo ? 'video' : (p?.media_type ?? p?.mediaType ?? (mediaTypes[0] ?? null));
 
   const resolvedId = safeNumber(p?.id ?? p?.post_id ?? p?.postId ?? p?.postID);
 
@@ -1210,16 +1214,30 @@ const normalizePost = (p: any): PostType => {
     shares_count: safeNumber(p?.shares_count ?? p?.shares),
     views: safeNumber(p?.views),
     visibility: p?.visibility ?? 'public',
-    type:
-      p?.type ??
-      (() => {
-        const t = mediaType || mediaTypes[0] || null;
-        if (!t) return 'post';
-        if (t.startsWith('image/')) return 'image';
-        if (t.startsWith('video/')) return 'video';
-        if (t.startsWith('audio/')) return 'audio';
-        return 'post';
-      })(),
+    type: isLive
+      ? 'live'
+      : p?.type ??
+        (() => {
+          const t = mediaType || mediaTypes[0] || null;
+          if (!t) return 'post';
+          if (t.startsWith('image/')) return 'image';
+          if (t.startsWith('video/')) return 'video';
+          if (t.startsWith('audio/')) return 'audio';
+          return 'post';
+        })(),
+    ...(isLive
+      ? {
+          live_stream_id: p?.live_stream_id ? String(p.live_stream_id) : null,
+          live_status: p?.live_status === 'live' || p?.is_live === true ? 'live' : 'ended',
+          is_live: p?.live_status === 'live' || p?.is_live === true,
+          is_live_replay:
+            !(p?.live_status === 'live' || p?.is_live === true) &&
+            Boolean(p?.recording_url || videoUrl),
+          viewer_count: safeNumber(p?.viewer_count, 0),
+          peak_viewers: safeNumber(p?.peak_viewers, 0),
+          recording_url: p?.recording_url ?? (videoUrl || null),
+        }
+      : {}),
     
     created_at: p?.created_at ?? p?.createdAt ?? new Date().toISOString(),
     
@@ -2978,7 +2996,41 @@ const [showStoryComments, setShowStoryComments] = useState(false);
       if (!res.ok) return;
       const data: any = await res.json().catch(() => null);
       if (data?.ok && Array.isArray(data.streams)) {
-        setLiveStreams(data.streams);
+        const activeList: LiveStreamSummary[] = data.streams;
+        setLiveStreams(activeList);
+
+        // Keep existing feed & profile live cards synchronized without reloading the whole feed
+        const activeMap = new Map<string, LiveStreamSummary>();
+        for (const s of activeList) {
+          if (s?.id) activeMap.set(String(s.id), s);
+        }
+        const syncCardList = (prev: any[]) =>
+          prev.map((item: any) => {
+            const sid = item?.live_stream_id ? String(item.live_stream_id) : '';
+            if (!sid) return item;
+            const liveNow = activeMap.get(sid);
+            if (liveNow) {
+              if (item.live_status === 'live' && item.viewer_count === liveNow.viewer_count) return item;
+              return {
+                ...item,
+                live_status: 'live',
+                is_live: true,
+                viewer_count: liveNow.viewer_count || 0,
+              };
+            }
+            if (item.live_status === 'live' || item.is_live === true) {
+              return {
+                ...item,
+                live_status: 'ended',
+                is_live: false,
+                is_live_replay: Boolean(item.recording_url || item.video_url),
+                viewer_count: 0,
+              };
+            }
+            return item;
+          });
+        setPosts((prev) => syncCardList(safeArray(prev)));
+        setProfilePosts((prev) => syncCardList(safeArray(prev)));
       }
     } catch {
       // Leave existing list untouched on transient network errors
@@ -10915,8 +10967,44 @@ const createPost = useCallback(
     };
   }, [products, ads]);
 
-  // Handle video click
+  // Handle video click (routes active live broadcasts to the immersive live viewer)
   const handleVideoClick = useCallback((item: any) => {
+    const isLivePost =
+      item?.type === 'live' ||
+      item?.media_type === 'live' ||
+      Boolean(item?.live_stream_id);
+    const isCurrentlyLive =
+      isLivePost && (item?.live_status === 'live' || item?.is_live === true);
+
+    if (isCurrentlyLive && item?.live_stream_id) {
+      setActiveLiveStreamId(String(item.live_stream_id));
+      setActiveLiveStreamSummary({
+        id: String(item.live_stream_id),
+        host_id: Number(item?.user_id ?? item?.author?.id ?? 0),
+        post_id: Number(item?.post_id ?? item?.id ?? 0) || null,
+        title: String(item?.content ?? item?.title ?? ''),
+        status: 'live',
+        thumbnail_url: item?.thumbnail_url ?? null,
+        recording_url: null,
+        viewer_count: Number(item?.viewer_count ?? 0),
+        peak_viewers: Number(item?.peak_viewers ?? 0),
+        likes_count: Number(item?.live_likes_count ?? item?.likes_count ?? 0),
+        started_at: String(item?.started_at ?? item?.created_at ?? new Date().toISOString()),
+        host_name: String(item?.author_name ?? item?.author?.name ?? 'Creator'),
+        host_username: item?.author_username ?? item?.author?.username ?? null,
+        host_avatar: item?.author_image ?? item?.author?.profile_image_url ?? null,
+        host_verified: Boolean(item?.is_verified ?? item?.author?.is_verified),
+      });
+      setLiveModalMode('watch');
+      setShowLiveModal(true);
+      return;
+    }
+
+    // Ended live broadcast with no saved recording yet — do not open an empty Reels player
+    if (isLivePost && !item?.recording_url && !item?.video_url) {
+      return;
+    }
+
     const videoId = resolveVideoId(item);
     if (!videoId) {
       console.warn('Could not resolve video ID for item:', item);
