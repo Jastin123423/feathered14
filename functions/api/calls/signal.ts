@@ -92,13 +92,31 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
   // This fixes the race where callee clicks Accept before the caller's initial SDP
   // offer arrives, and enables seamless ICE restart if the network changes mid-call.
 
-  // Store signal event
-  await ctx.env.DB.prepare(
-    `INSERT INTO call_signals (call_id, from_user_id, to_user_id, type, payload)
-     VALUES (?, ?, ?, ?, ?)`
-  )
-    .bind(call_id, me, to_user_id, type, serializedPayload)
-    .run();
+  // Store signal event (fallback for older DBs whose CHECK constraint lacks 'ice_restart')
+  try {
+    await ctx.env.DB.prepare(
+      `INSERT INTO call_signals (call_id, from_user_id, to_user_id, type, payload)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+      .bind(call_id, me, to_user_id, type, serializedPayload)
+      .run();
+  } catch (err: any) {
+    const errMsg = String(err?.message || err || "");
+    if (type === "ice_restart" && /CHECK constraint failed/i.test(errMsg)) {
+      const wrappedPayload = JSON.stringify({
+        __kind: "ice_restart",
+        ...(payload && typeof payload === "object" ? payload : {}),
+      });
+      await ctx.env.DB.prepare(
+        `INSERT INTO call_signals (call_id, from_user_id, to_user_id, type, payload)
+         VALUES (?, ?, ?, 'ice', ?)`
+      )
+        .bind(call_id, me, to_user_id, wrappedPayload)
+        .run();
+    } else {
+      throw err;
+    }
+  }
 
   // Update call status for key lifecycle events
   if (type === "accept") {
@@ -121,7 +139,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
          ELSE 'ended'
        END,
        updated_at=CURRENT_TIMESTAMP
-       WHERE id=?`
+       WHERE id=? AND status IN ('ringing', 'accepted')`
     )
       .bind(call_id)
       .run();

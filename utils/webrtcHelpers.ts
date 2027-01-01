@@ -19,6 +19,7 @@ export const DEFAULT_RTC_ICE_SERVERS: RTCIceServer[] = [
 ];
 
 type TurnCacheEntry = {
+  userId: number;
   config: RTCConfiguration;
   expiresAt: number;
   transports: { udp: boolean; tcp: boolean; tls: boolean };
@@ -72,7 +73,11 @@ export async function fetchTurnRTCConfiguration(args: {
   transports: { udp: boolean; tcp: boolean; tls: boolean };
 }> {
   const now = Date.now();
-  if (cachedTurnConfig && cachedTurnConfig.expiresAt - TURN_CACHE_SAFETY_MS > now) {
+  if (
+    cachedTurnConfig &&
+    cachedTurnConfig.userId === args.userId &&
+    cachedTurnConfig.expiresAt - TURN_CACHE_SAFETY_MS > now
+  ) {
     return {
       config: cachedTurnConfig.config,
       hasTurn: true,
@@ -131,7 +136,7 @@ export async function fetchTurnRTCConfiguration(args: {
             iceTransportPolicy: "all",
           };
           if (Number.isFinite(expiresAt) && expiresAt > Date.now() + TURN_CACHE_SAFETY_MS) {
-            cachedTurnConfig = { config, expiresAt, transports };
+            cachedTurnConfig = { userId: args.userId, config, expiresAt, transports };
           }
           return {
             config,

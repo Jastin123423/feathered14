@@ -1090,6 +1090,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   useEffect(() => { localStreamRef.current = localStream; }, [localStream]);
 
   const setCallPeer = (id: number, name?: string, avatar?: string | null) => {
+    callPeerIdRef.current = id;
     setCallPeerId(id);
     setCallPeerName((name && String(name).trim()) ? String(name).trim() : "User");
     setCallPeerAvatar(avatar ?? null);
@@ -1633,10 +1634,49 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     return `${mm}:${ss < 10 ? "0" : ""}${ss}`;
   };
 
+  const normalizeSdpInit = (raw: any, fallbackType: "offer" | "answer"): RTCSessionDescriptionInit | null => {
+    if (!raw) return null;
+    if (typeof raw === "string") {
+      return raw.trim() ? { type: fallbackType, sdp: raw } : null;
+    }
+    const rawType = String(raw?.type || raw?.sdp?.type || fallbackType).toLowerCase();
+    const sdpType: "offer" | "answer" = rawType === "answer" ? "answer" : "offer";
+    const sdpText = typeof raw?.sdp === "string"
+      ? raw.sdp
+      : typeof raw?.sdp?.sdp === "string"
+        ? raw.sdp.sdp
+        : typeof raw?.description === "string"
+          ? raw.description
+          : "";
+    if (!sdpText.trim()) return null;
+    return { type: sdpType, sdp: sdpText };
+  };
+
+  const normalizeIceInit = (raw: any): RTCIceCandidateInit | null => {
+    if (!raw || typeof raw !== "object") return null;
+    const candidate = typeof raw?.candidate === "string"
+      ? raw.candidate
+      : typeof raw?.sdp === "string"
+        ? raw.sdp
+        : "";
+    if (!candidate.trim()) return null;
+    const sdpMid = raw?.sdpMid ?? raw?.mid ?? null;
+    const rawIdx = raw?.sdpMLineIndex ?? raw?.mLineIndex ?? raw?.mlineindex;
+    const sdpMLineIndex = rawIdx !== undefined && rawIdx !== null && Number.isFinite(Number(rawIdx))
+      ? Number(rawIdx)
+      : null;
+    return {
+      candidate,
+      sdpMid: sdpMid !== null && sdpMid !== undefined ? String(sdpMid) : undefined,
+      sdpMLineIndex: sdpMLineIndex !== null ? sdpMLineIndex : undefined,
+    };
+  };
+
   const flushPendingIce = async (pc: RTCPeerConnection) => {
     const list = pendingIceRef.current.splice(0);
-    for (const c of list) {
-      if (!c || !c.candidate) continue;
+    for (const raw of list) {
+      const c = normalizeIceInit(raw);
+      if (!c) continue;
       try {
         await pc.addIceCandidate(new RTCIceCandidate(c));
       } catch {}
@@ -1715,16 +1755,16 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     });
     if (!turnRes.hasTurn) return false;
     try {
-      pc.setConfiguration({
-        iceServers: turnRes.config.iceServers,
-        // Keep "all" so ICE still prefers direct P2P whenever reachable
-        iceTransportPolicy: "all",
-      });
+      // Pass full config so bundlePolicy/rtcpMuxPolicy stay consistent across browsers
+      pc.setConfiguration(turnRes.config);
       turnEscalatedRef.current = true;
       return true;
     } catch {
       try {
-        pc.setConfiguration(turnRes.config);
+        pc.setConfiguration({
+          iceServers: turnRes.config.iceServers,
+          iceTransportPolicy: "all",
+        });
         turnEscalatedRef.current = true;
         return true;
       } catch {
@@ -1846,6 +1886,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     makingRestartRef.current = true;
     clearDirectConnectTimer();
     iceRestartAttemptsRef.current += 1;
+    callPhaseRef.current = "reconnecting";
     setCallPhase("reconnecting");
     setCallErrorText(null);
 
@@ -1951,8 +1992,11 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     cid: string,
     otherUserId: number,
     stream: MediaStream,
-    rtcConfig: RTCConfiguration
+    rtcConfig: RTCConfiguration,
+    explicitMode?: "voice" | "video"
   ) => {
+    const activeMode: "voice" | "video" = explicitMode || callModeRef.current;
+    callModeRef.current = activeMode;
     if (peerConnectionRef.current) {
       try { peerConnectionRef.current.close(); } catch {}
     }
@@ -1976,14 +2020,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
     stream.getTracks().forEach((t) => pc.addTrack(t, stream));
     // Prioritize hardware-accelerated, battery-friendly video codecs (H.264 -> VP8 -> VP9 -> AV1)
-    if (callModeRef.current === "video") {
+    if (activeMode === "video") {
       applyPreferredVideoCodecs(pc);
     }
 
     adaptiveControllerRef.current?.stop();
     const controller = new AdaptiveQualityController({
       pc,
-      callMode: callModeRef.current,
+      callMode: activeMode,
       qualityMode: callQualityModeRef.current,
       camEnabled: stream.getVideoTracks().some((t) => t.enabled),
       onStatusChange: ({ videoPausedForAudio: paused }) => {
@@ -2026,6 +2070,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         callConnectedAtRef.current = Date.now();
       }
       setCallErrorText(null);
+      callPhaseRef.current = "active";
       setCallPhase("active");
       startCallTimer();
       startStatsMonitor(cid, pc);
@@ -2036,6 +2081,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       if (callPhaseRef.current === "ended") return;
       clearDisconnectGrace();
       if (callPhaseRef.current === "active") {
+        callPhaseRef.current = "reconnecting";
         setCallPhase("reconnecting");
       }
       disconnectGraceRef.current = window.setTimeout(() => {
@@ -2097,6 +2143,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       clearOutgoingTimeout();
       stopRingtone();
       if (callPhaseRef.current === "outgoing") {
+        callPhaseRef.current = "connecting";
         setCallPhase("connecting");
       }
       return;
@@ -2129,7 +2176,11 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     const cid = String(callIdRef.current || incomingPopupRef.current?.id || "");
     if (!cid || !otherId) return;
 
-    if (type === "ice_restart") {
+    const isIceRestart =
+      type === "ice_restart" ||
+      (type === "ice" && payload?.__kind === "ice_restart");
+
+    if (isIceRestart) {
       if (callInitiatorRef.current === "me") {
         try {
           if (payload?.escalate_turn && !turnEscalatedRef.current) {
@@ -2155,6 +2206,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
     if (type === "offer" && payload) {
       try {
+        const sdpInit = normalizeSdpInit(payload, "offer");
+        if (!sdpInit) return;
         if (payload?.escalate_turn && !turnEscalatedRef.current) {
           await applyTurnConfiguration(cid, pc);
         }
@@ -2162,15 +2215,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         if (pc.signalingState === "have-local-offer") {
           await pc.setLocalDescription({ type: "rollback" } as RTCSessionDescriptionInit).catch(() => {});
         }
-        await pc.setRemoteDescription(
-          new RTCSessionDescription({ type: payload.type, sdp: payload.sdp })
-        );
+        await pc.setRemoteDescription(new RTCSessionDescription(sdpInit));
         remoteDescSetRef.current = true;
         await flushPendingIce(pc);
         const answer = await pc.createAnswer();
         const localAnswer = await applyOptimizedLocalDescription(pc, answer);
         await sendSignal(cid, otherId, "answer", localAnswer, 2);
         if (callPhaseRef.current !== "active") {
+          callPhaseRef.current = "connecting";
           setCallPhase("connecting");
           if (!turnEscalatedRef.current) {
             scheduleDirectConnectFallback(cid, otherId, pc);
@@ -2184,14 +2236,15 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
     if (type === "answer" && payload) {
       try {
-        if (pc.signalingState === "have-local-offer" || !pc.currentRemoteDescription) {
-          await pc.setRemoteDescription(
-            new RTCSessionDescription({ type: payload.type, sdp: payload.sdp })
-          );
+        const sdpInit = normalizeSdpInit(payload, "answer");
+        if (!sdpInit) return;
+        if (pc.signalingState === "have-local-offer") {
+          await pc.setRemoteDescription(new RTCSessionDescription(sdpInit));
           remoteDescSetRef.current = true;
           await flushPendingIce(pc);
         }
         if (callPhaseRef.current !== "active") {
+          callPhaseRef.current = "connecting";
           setCallPhase("connecting");
           if (!turnEscalatedRef.current) {
             scheduleDirectConnectFallback(cid, otherId, pc);
@@ -2204,12 +2257,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     }
 
     if (type === "ice" && payload) {
+      const iceInit = normalizeIceInit(payload);
+      if (!iceInit) return;
       if (!remoteDescSetRef.current || !pc.remoteDescription) {
-        pendingIceRef.current.push(payload);
+        pendingIceRef.current.push(iceInit);
         return;
       }
       try {
-        await pc.addIceCandidate(new RTCIceCandidate(payload));
+        await pc.addIceCandidate(new RTCIceCandidate(iceInit));
       } catch {}
     }
   };
@@ -2263,11 +2318,13 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     callInitiatorRef.current = "them";
     callEndReasonRef.current = "none";
     processedSignalIdsRef.current = new Set();
+    incomingPopupRef.current = c;
     setIncomingPopup(c);
     setCallId(cid);
     callIdRef.current = cid;
     callCursorRef.current = 0;
     setCallCursor(0);
+    callModeRef.current = mode;
     setCallMode(mode);
     setCallErrorText(null);
     setCallPeer(
@@ -2276,6 +2333,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       (c.caller_avatar || c.caller_profile_image_url || (recipient as any)?.profile_image_url || null) as string | null
     );
     setCallOpen(true);
+    callPhaseRef.current = "connecting";
     setCallPhase("connecting");
     stopRingtone();
 
@@ -2286,13 +2344,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         getCallMediaStream(mode, "user", callQualityModeRef.current),
       ]);
 
+      localStreamRef.current = stream;
       setLocalStream(stream);
       setFacingMode("user");
       setMicOn(stream.getAudioTracks().length > 0);
       setCamOn(videoEnabled);
 
       // 2) Create PeerConnection BEFORE polling so queued SDP offer is handled on arrival
-      makePeerConnection(cid, otherId, stream, rtcConfig);
+      makePeerConnection(cid, otherId, stream, rtcConfig, mode);
 
       // 3) Start polling signals FIRST, then send accept (prevents missed offer race)
       startPollingCallEvents(cid);
@@ -2300,6 +2359,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     } catch (e: any) {
       stopRingtone();
       setCallErrorText(e?.message || "Failed to join call");
+      sendSignal(cid, otherId, "decline", { reason: "media_error" }, 1).catch(() => {});
       window.setTimeout(() => endCall(true), 1600);
     }
   };
@@ -2343,12 +2403,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     callEndReasonRef.current = "none";
     processedSignalIdsRef.current = new Set();
     setCallErrorText(null);
+    callModeRef.current = mode;
     setCallMode(mode);
     setCallPeer(
       otherId,
       safeStr((recipient as any)?.name || (recipient as any)?.username || "User"),
       ((recipient as any)?.profile_image_url || null) as string | null
     );
+    callPhaseRef.current = "outgoing";
     setCallPhase("outgoing");
     setCallOpen(true);
 
@@ -2360,6 +2422,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         getCallMediaStream(mode, "user", callQualityModeRef.current),
       ]);
 
+      localStreamRef.current = stream;
       setLocalStream(stream);
       setFacingMode("user");
       setMicOn(stream.getAudioTracks().length > 0);
@@ -2380,7 +2443,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       setCallCursor(0);
 
       // 3) Create PeerConnection, generate SDP offer, optimize Opus audio, send offer with retries
-      const pc = makePeerConnection(cid, otherId, stream, rtcConfig);
+      const pc = makePeerConnection(cid, otherId, stream, rtcConfig, mode);
       const offer = await pc.createOffer({
         offerToReceiveAudio: true,
         offerToReceiveVideo: mode === "video",
@@ -2403,7 +2466,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     } catch (e: any) {
       stopRingtone();
       setCallErrorText(e?.message || "Call failed");
-      window.setTimeout(() => endCall(true), 1600);
+      const hasCreatedCall = Boolean(callIdRef.current);
+      window.setTimeout(() => endCall(!hasCreatedCall), 1600);
     }
   };
 
@@ -2491,6 +2555,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     remoteStreamRef.current = null;
     setLocalStream(null);
     setRemoteStream(null);
+    incomingPopupRef.current = null;
     setIncomingPopup(null);
     setCallId(null);
     callIdRef.current = null;
@@ -2510,6 +2575,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     callEndReasonRef.current = "none";
     callInitiatorRef.current = "none";
     lastIncomingShownRef.current = null;
+    callPhaseRef.current = "ended";
     setCallPhase("ended");
     setTimeout(() => {
       setCallOpen(false);

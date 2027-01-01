@@ -25,13 +25,13 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
   const me = safeNum(ctx.request.headers.get("x-user-id"));
   if (!me) return json({ error: "Missing x-user-id" }, 401);
 
-  // Mark calls as missed if they've been ringing > 30 seconds and not accepted
+  // Mark calls as missed if they've been ringing >= 45 seconds and not accepted
   await ctx.env.DB.prepare(
     `
     UPDATE calls
     SET status='missed', updated_at=CURRENT_TIMESTAMP
     WHERE status='ringing'
-      AND (strftime('%s','now') - strftime('%s', created_at)) >= 30
+      AND (strftime('%s','now') - strftime('%s', created_at)) >= 45
     `
   ).run();
 
