@@ -25,6 +25,12 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
   if (!ready) return json({ ok: false, error: "Failed to initialize live storage" }, 500);
 
   if (ctx.request.method === "GET") {
+    const url = new URL(ctx.request.url);
+    const statusParam = safeStr(url.searchParams.get("status")).trim().toLowerCase();
+    const wantEnded = statusParam === "ended";
+    const hostFilter = safeInt(url.searchParams.get("host_id"), 0);
+    const limit = Math.min(Math.max(safeInt(url.searchParams.get("limit"), 30), 1), 50);
+
     // Clean up abandoned live streams whose host stopped sending heartbeats for > 2 minutes
     await ctx.env.DB.prepare(
       `UPDATE live_streams
@@ -34,15 +40,27 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       .run()
       .catch(() => {});
 
+    const conditions = [wantEnded ? "ls.status = 'ended' AND ls.recording_url IS NOT NULL" : "ls.status = 'live'"];
+    const bindings: any[] = [];
+    if (hostFilter > 0) {
+      conditions.push("ls.host_id = ?");
+      bindings.push(hostFilter);
+    }
+    bindings.push(limit);
+
+    const orderBy = wantEnded ? "ls.ended_at DESC, ls.started_at DESC" : "viewer_count DESC, ls.started_at DESC";
+
     const res = await ctx.env.DB.prepare(
       `SELECT
         ls.id,
         ls.host_id,
         ls.title,
         ls.status,
+        ls.recording_url,
         ls.peak_viewers,
         ls.likes_count,
         ls.started_at,
+        ls.ended_at,
         ls.updated_at,
         COALESCE(NULLIF(TRIM(u.name), ''), u.username, 'Creator') AS host_name,
         u.username AS host_username,
@@ -58,14 +76,21 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         ) AS viewer_count
       FROM live_streams ls
       LEFT JOIN users u ON u.id = ls.host_id
-      WHERE ls.status = 'live'
-      ORDER BY viewer_count DESC, ls.started_at DESC
-      LIMIT 30`
+      WHERE ${conditions.join(" AND ")}
+      ORDER BY ${orderBy}
+      LIMIT ?`
     )
+      .bind(...bindings)
       .all<any>()
       .catch(() => ({ results: [] }));
 
-    return json({ ok: true, streams: res.results || [] });
+    const streams = (res.results || []).map((row: any) => ({
+      ...row,
+      host_verified: Boolean(row.host_verified),
+      viewer_count: wantEnded ? 0 : Math.max(0, safeInt(row.viewer_count, 0)),
+    }));
+
+    return json({ ok: true, streams });
   }
 
   if (ctx.request.method === "POST") {

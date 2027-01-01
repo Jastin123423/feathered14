@@ -156,7 +156,10 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
 
   if (ctx.request.method === "DELETE") {
     const url = new URL(ctx.request.url);
-    const commentId = safeInt(url.searchParams.get("comment_id"), 0);
+    const commentId = safeInt(
+      url.searchParams.get("comment_id") ?? url.searchParams.get("commentId"),
+      0
+    );
     if (!commentId) return json({ ok: false, error: "Missing comment_id" }, 400);
 
     const commentRow = await ctx.env.DB.prepare(

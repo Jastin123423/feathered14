@@ -1293,7 +1293,7 @@ export const LiveStreamModal: React.FC<Props> = ({
     setComments((prev) => prev.filter((c) => c.id !== commentId));
     try {
       await fetch(
-        resolveApiUrl(`/api/live/${encodeURIComponent(sid)}/comment?commentId=${commentId}`),
+        resolveApiUrl(`/api/live/${encodeURIComponent(sid)}/comment?comment_id=${commentId}`),
         { method: "DELETE", headers: authHeaders(false) }
       );
     } catch {}

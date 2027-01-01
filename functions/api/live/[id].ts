@@ -15,7 +15,7 @@ type Env = { DB: D1Database };
 
 export const onRequest: PagesFunction<Env> = async (ctx) => {
   const isGet = ctx.request.method === "GET";
-  const cors = buildLiveCors(ctx.request, "GET,PATCH,POST,OPTIONS", isGet);
+  const cors = buildLiveCors(ctx.request, "GET,PATCH,POST,DELETE,OPTIONS", isGet);
   const json = (data: any, status = 200) =>
     new Response(JSON.stringify(data), {
       status,
@@ -161,6 +161,12 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         .bind(safeRecUrl, streamId)
         .run();
 
+      // Remove transient WebRTC signaling payloads once the broadcast ends
+      await ctx.env.DB.prepare(`DELETE FROM live_signals WHERE stream_id = ?`)
+        .bind(streamId)
+        .run()
+        .catch(() => {});
+
       const commentsRow = await ctx.env.DB.prepare(
         `SELECT COUNT(*) AS c FROM live_comments WHERE stream_id = ? AND is_deleted = 0 AND kind = 'comment'`
       )
@@ -186,6 +192,18 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
     }
 
     return json({ ok: false, error: "Unsupported action" }, 400);
+  }
+
+  if (ctx.request.method === "DELETE") {
+    await ctx.env.DB.batch([
+      ctx.env.DB.prepare(`DELETE FROM live_signals WHERE stream_id = ?`).bind(streamId),
+      ctx.env.DB.prepare(`DELETE FROM live_reactions WHERE stream_id = ?`).bind(streamId),
+      ctx.env.DB.prepare(`DELETE FROM live_comments WHERE stream_id = ?`).bind(streamId),
+      ctx.env.DB.prepare(`DELETE FROM live_moderators WHERE stream_id = ?`).bind(streamId),
+      ctx.env.DB.prepare(`DELETE FROM live_viewers WHERE stream_id = ?`).bind(streamId),
+      ctx.env.DB.prepare(`DELETE FROM live_streams WHERE id = ?`).bind(streamId),
+    ]);
+    return json({ ok: true, deleted_id: streamId });
   }
 
   return json({ ok: false, error: "Method not allowed" }, 405);

@@ -96,8 +96,10 @@ export async function ensureLiveSchema(db?: D1Database): Promise<boolean> {
     // Helpful indexes for fast real-time polling
     await Promise.all([
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_live_streams_status ON live_streams (status, started_at)`).run().catch(() => {}),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_live_streams_host_status ON live_streams (host_id, status)`).run().catch(() => {}),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_live_viewers_active ON live_viewers (stream_id, is_kicked, last_seen)`).run().catch(() => {}),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_live_comments_poll ON live_comments (stream_id, id)`).run().catch(() => {}),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_live_comments_stream_deleted ON live_comments (stream_id, is_deleted, id)`).run().catch(() => {}),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_live_reactions_poll ON live_reactions (stream_id, id)`).run().catch(() => {}),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_live_signals_poll ON live_signals (stream_id, to_user_id, id)`).run().catch(() => {}),
     ]);

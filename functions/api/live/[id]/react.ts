@@ -5,6 +5,7 @@ import {
   ALLOWED_LIVE_EMOJIS,
   buildLiveCors,
   ensureLiveSchema,
+  isBlockedBetween,
   safeInt,
   safeStr,
 } from "../../../utils/_liveSchema";
@@ -41,7 +42,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
   }
 
   const stream = await ctx.env.DB.prepare(
-    `SELECT status FROM live_streams WHERE id = ? LIMIT 1`
+    `SELECT host_id, status FROM live_streams WHERE id = ? LIMIT 1`
   )
     .bind(streamId)
     .first<any>()
@@ -49,6 +50,22 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
 
   if (!stream) return json({ ok: false, error: "Live stream not found" }, 404);
   if (stream.status !== "live") return json({ ok: false, error: "Stream has ended" }, 409);
+
+  const hostId = safeInt(stream.host_id);
+  if (me !== hostId) {
+    const kickRow = await ctx.env.DB.prepare(
+      `SELECT is_kicked FROM live_viewers WHERE stream_id = ? AND user_id = ? LIMIT 1`
+    )
+      .bind(streamId, me)
+      .first<any>()
+      .catch(() => null);
+    if (kickRow?.is_kicked) {
+      return json({ ok: false, error: "You have been removed from this live stream" }, 403);
+    }
+    if (await isBlockedBetween(ctx.env.DB, hostId, me)) {
+      return json({ ok: false, error: "Cannot react to this stream" }, 403);
+    }
+  }
 
   await ctx.env.DB.batch([
     ctx.env.DB.prepare(
