@@ -40,6 +40,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
     `
     SELECT
       c.id,
+      c.id AS call_id,
       c.caller_id,
       c.callee_id,
       c.call_type,
